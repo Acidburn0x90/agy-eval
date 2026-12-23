@@ -489,6 +489,9 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     assert uv_with.get("cache-dependency-glob") == "pyproject.toml"
     assert "uv pip install" in wf_text
     assert "python3 -B -m pip install" not in wf_text
+    # setup-uv@v5 with python-version already creates and activates .venv;
+    # invoking bare `uv venv` without --clear fails with exit code 2.
+    assert "uv venv" not in wf_text or "--clear" in wf_text
 
     # Verify pinned rhysd/actionlint static validation step (no mutable third-party action)
     actionlint_steps = [

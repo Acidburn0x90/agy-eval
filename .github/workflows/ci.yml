@@ -47,9 +47,7 @@ jobs:
           cache-dependency-glob: "pyproject.toml"
 
       - name: Install agy-eval and dev dependencies
-        run: |
-          uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python --quiet -e ".[dev]"
+        run: uv pip install --quiet -e ".[dev]"
 
       - name: Run offline/mock pytest suite
         env:
