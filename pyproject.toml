@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agy-eval"
+version = "0.1.0"
+description = "Antigravity agent evaluation harness built on UK AISI inspect_ai"
+requires-python = ">=3.11"
+dependencies = [
+    "inspect-ai",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
+[tool.setuptools.packages.find]
+include = ["agy_eval*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

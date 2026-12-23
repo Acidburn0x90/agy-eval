@@ -1,0 +1,75 @@
+"""CLI end-to-end tests invoking ~/.local/bin/agy-eval from an unrelated cwd."""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+WRAPPER = Path.home() / ".local" / "bin" / "agy-eval"
+SCRIPTS_PYCACHE = Path.home() / "Sync" / "antigravity" / "scripts" / "__pycache__"
+
+
+def test_cli_list_json() -> None:
+    proc = subprocess.run(
+        [str(WRAPPER), "list", "--json"],
+        cwd="/tmp",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    suite_names = {s["name"] for s in data["suites"]}
+    assert suite_names == {"regression", "capability"}
+    assert "token-budget-guard" in data["ablatable"]["hooks"]
+
+
+def test_cli_run_regression_ablation_json_and_zero_pycache(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        [
+            str(WRAPPER),
+            "run",
+            "--suite",
+            "regression",
+            "--trials",
+            "2",
+            "--ablate",
+            "polkit-sudo-rewrite",
+            "--log-dir",
+            str(tmp_path),
+            "--json",
+        ],
+        cwd="/tmp",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["suite"] == "regression"
+    assert data["trials"] == 2
+    base_run = data["runs"][0]
+    assert base_run["pass_rate"] == 1.0
+    assert base_run["pass_at_k"] == 1.0
+    assert base_run["pass_pow_k"] == 1.0
+    assert Path(base_run["log_location"]).is_file()
+
+    delta = data["ablation"]["deltas"][0]
+    assert delta["ablated_component"] == "polkit-sudo-rewrite"
+    assert delta["verdict"] == "KEEP"
+    assert delta["delta_pass_rate"] == -0.25
+
+    # Zero pollution invariant on ~/Sync/antigravity/scripts/__pycache__
+    assert not SCRIPTS_PYCACHE.exists()
+
+
+def test_cli_view_dry_run(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        [str(WRAPPER), "view", "--log-dir", str(tmp_path), "--dry-run"],
+        cwd="/tmp",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "inspect view --log-dir" in proc.stdout

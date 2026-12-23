@@ -1,0 +1,17 @@
+# Virtual environment & Python bytecode
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Inspect AI eval logs & transcripts
+logs/
+
+# Graphify & local environment
+graphify-out/
+.env
+.env.*
