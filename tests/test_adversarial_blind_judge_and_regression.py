@@ -470,16 +470,39 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     assert "3.12" in wf_text
     assert "pytest" in wf_text
 
-    # Verify actions/setup-python@v5 uses pip caching keyed on pyproject.toml
-    setup_steps = [
+    # Verify concurrency cancel-in-progress group
+    concurrency = doc.get("concurrency")
+    assert isinstance(concurrency, dict)
+    assert concurrency.get("group") == "${{ github.workflow }}-${{ github.ref }}"
+    assert concurrency.get("cancel-in-progress") is True
+
+    # Verify astral-sh/setup-uv@v5 with caching keyed on pyproject.toml
+    steps = doc["jobs"]["test"]["steps"]
+    uv_steps = [
         step
-        for step in doc["jobs"]["test"]["steps"]
-        if str(step.get("uses", "")).startswith("actions/setup-python@v5")
+        for step in steps
+        if str(step.get("uses", "")).startswith("astral-sh/setup-uv@v5")
     ]
-    assert len(setup_steps) == 1
-    setup_with = setup_steps[0].get("with", {})
-    assert setup_with.get("cache") == "pip"
-    assert setup_with.get("cache-dependency-path") == "pyproject.toml"
+    assert len(uv_steps) == 1
+    uv_with = uv_steps[0].get("with", {})
+    assert uv_with.get("enable-cache") is True
+    assert uv_with.get("cache-dependency-glob") == "pyproject.toml"
+    assert "uv pip install" in wf_text
+    assert "python3 -B -m pip install" not in wf_text
+
+    # Verify pinned rhysd/actionlint static validation step (no mutable third-party action)
+    actionlint_steps = [
+        step
+        for step in steps
+        if "actionlint" in str(step.get("name", "")).lower()
+    ]
+    assert len(actionlint_steps) == 1
+    al_step = actionlint_steps[0]
+    assert "uses" not in al_step
+    al_run = str(al_step.get("run", ""))
+    assert "https://github.com/rhysd/actionlint/releases/download/v" in al_run
+    assert "sha256sum -c" in al_run
+    assert "actionlint" in al_run
 
     # Verify README.md includes the CI status badge
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
