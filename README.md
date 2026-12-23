@@ -1,5 +1,7 @@
 # agy-eval
 
+[![CI](https://github.com/Acidburn0x90/agy-eval/actions/workflows/ci.yml/badge.svg)](https://github.com/Acidburn0x90/agy-eval/actions/workflows/ci.yml)
+
 Deterministic agent harness evaluation suite built on **UK AISI `inspect_ai`** with blind `$0` local logprobs judging, JEV selective abstention, per-rule token ROI ablation sweeps, and automatic `.eval` log rotation.
 
 ## Features

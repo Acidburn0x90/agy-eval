@@ -470,6 +470,24 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     assert "3.12" in wf_text
     assert "pytest" in wf_text
 
+    # Verify actions/setup-python@v5 uses pip caching keyed on pyproject.toml
+    setup_steps = [
+        step
+        for step in doc["jobs"]["test"]["steps"]
+        if str(step.get("uses", "")).startswith("actions/setup-python@v5")
+    ]
+    assert len(setup_steps) == 1
+    setup_with = setup_steps[0].get("with", {})
+    assert setup_with.get("cache") == "pip"
+    assert setup_with.get("cache-dependency-path") == "pyproject.toml"
+
+    # Verify README.md includes the CI status badge
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert (
+        "[![CI](https://github.com/Acidburn0x90/agy-eval/actions/workflows/ci.yml/badge.svg)]"
+        "(https://github.com/Acidburn0x90/agy-eval/actions/workflows/ci.yml)"
+    ) in readme_text
+
 
 def test_repository_zero_pii_and_zero_secrets() -> None:
     pii_salt = b"agy-kit-pii-gate-v1:"
