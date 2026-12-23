@@ -473,16 +473,16 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     assert concurrency.get("group") == "${{ github.workflow }}-${{ github.ref }}"
     assert concurrency.get("cancel-in-progress") is True
 
-    # Verify shared lint job + test matrix (needs: lint, Python 3.12 + 3.13, fail-fast: false)
+    # Verify parallel lint, test matrix (Python 3.12 + 3.13, fail-fast: false), and dedicated mutation jobs
     jobs = doc["jobs"]
     assert "lint" in jobs, "CI must define a shared lint job"
     assert "test" in jobs, "CI must define a test job"
+    assert "mutation" in jobs, "CI must define a dedicated parallel mutation job"
     lint_job = jobs["lint"]
     job = jobs["test"]
-    needs = job.get("needs")
-    assert needs == "lint" or (isinstance(needs, list) and "lint" in needs), (
-        "test matrix job must depend on shared lint job (needs: lint)"
-    )
+    mutation_job = jobs["mutation"]
+    assert not job.get("needs"), "test matrix job must run in parallel with lint (no needs: lint)"
+    assert not mutation_job.get("needs"), "mutation job must run in parallel with lint and test (no needs)"
     strategy = job.get("strategy", {})
     assert strategy.get("fail-fast") is False
     py_versions = strategy.get("matrix", {}).get("python-version", [])
@@ -493,9 +493,9 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     sha_line_re = re.compile(
         r"uses:\s*[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}\s+#\s*v\d+\.\d+\.\d+"
     )
-    all_steps = [*lint_job["steps"], *job["steps"]]
+    all_steps = [*lint_job["steps"], *job["steps"], *mutation_job["steps"]]
     uses_steps = [step for step in all_steps if "uses" in step]
-    assert len(uses_steps) >= 4
+    assert len(uses_steps) >= 6
     for step in uses_steps:
         uses_val = str(step["uses"])
         assert sha_uses_re.match(uses_val), f"Action must be pinned to 40-char SHA: {uses_val!r}"
@@ -545,16 +545,35 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
         "Shared lint job must run exact-pinned uvx ruff==0.17.8 check"
     )
 
-    # Verify main pytest excludes mutation and mutation self-test runs once via -m mutation
+    # Verify main pytest excludes mutation with >=75% floor and dedicated mutation job runs -m mutation
     run_blobs = [str(step.get("run", "")) for step in steps]
-    assert any("not live_host and not mutation" in blob for blob in run_blobs), (
-        "CI pytest coverage step must exclude live_host and mutation"
+    pytest_blobs = [blob for blob in run_blobs if "not live_host and not mutation" in blob]
+    assert len(pytest_blobs) == 1, "CI pytest coverage step must exclude live_host and mutation"
+    ci_cov_match = re.search(r"--cov-fail-under=(\d+)", pytest_blobs[0])
+    assert ci_cov_match is not None and int(ci_cov_match.group(1)) >= 75, (
+        "CI pytest step must enforce --cov-fail-under>=75"
     )
-    mutation_steps = [step for step in steps if "-m mutation" in str(step.get("run", ""))]
-    assert len(mutation_steps) == 1, "CI must run deterministic fail-closed mutation self-test via -m mutation"
-    assert "matrix.python-version" in str(mutation_steps[0].get("if", "")), (
-        "Mutation self-test should be gated to run once across the Python matrix"
+    assert not [step for step in steps if "-m mutation" in str(step.get("run", ""))], (
+        "test matrix job must not run mutation inline; mutation runs in dedicated parallel job"
     )
+
+    mutation_steps = mutation_job["steps"]
+    mut_uv_steps = [
+        step
+        for step in mutation_steps
+        if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
+    ]
+    assert len(mut_uv_steps) == 1
+    mut_uv_with = mut_uv_steps[0].get("with", {})
+    assert mut_uv_with.get("python-version") == "3.12"
+    assert mut_uv_with.get("activate-environment") is True
+    assert mut_uv_with.get("enable-cache") is True
+    assert mut_uv_with.get("cache-dependency-glob") == "pyproject.toml"
+
+    mut_run_steps = [step for step in mutation_steps if "-m mutation" in str(step.get("run", ""))]
+    assert len(mut_run_steps) == 1, "Dedicated mutation job must run fail-closed mutation self-test via -m mutation"
+    mut_run_cmd = str(mut_run_steps[0].get("run", ""))
+    assert "--no-cov" in mut_run_cmd and "-n 0" in mut_run_cmd
 
     # Verify pyproject.toml enforces strict pytest flags, markers, -n auto, coverage floor, dev deps, and ruff
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
@@ -577,7 +596,7 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     ):
         assert flag in addopts, f"pyproject.toml addopts missing {flag!r}"
     cov_match = re.search(r"--cov-fail-under=(\d+)", addopts)
-    assert cov_match is not None and int(cov_match.group(1)) >= 62
+    assert cov_match is not None and int(cov_match.group(1)) >= 75
 
     ruff_lint = pyproject["tool"]["ruff"]["lint"]
     assert set(ruff_lint.get("select", [])) >= {"E", "F", "W", "B", "S"}

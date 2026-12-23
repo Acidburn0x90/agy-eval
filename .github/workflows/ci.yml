@@ -49,7 +49,6 @@ jobs:
 
   test:
     name: "Offline/Mock Pytest & Blind-Judge Gate (Python ${{ matrix.python-version }})"
-    needs: lint
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -73,10 +72,27 @@ jobs:
       - name: Run offline/mock pytest suite
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: .venv/bin/python -B -m pytest -m "not live_host and not mutation" --cov-fail-under=65 -v
+        run: .venv/bin/python -B -m pytest -m "not live_host and not mutation" --cov-fail-under=75 -v
+
+  mutation:
+    name: "Fail-Closed Judge Mutation Self-Test (Python 3.12)"
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout agy-eval
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Install agy-eval and dev dependencies
+        run: uv pip install --quiet -e ".[dev]"
 
       - name: Run fail-closed judge mutation self-test
-        if: matrix.python-version == '3.12'
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: .venv/bin/python -B -m pytest -m mutation --no-cov -n 0 -v

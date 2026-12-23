@@ -25,7 +25,7 @@ include = ["agy_eval*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q -n auto --strict-markers --strict-config -W error::ResourceWarning -W error::RuntimeWarning -W error::DeprecationWarning:agy_eval.* --cov=agy_eval --cov-fail-under=65"
+addopts = "-q -n auto --strict-markers --strict-config -W error::ResourceWarning -W error::RuntimeWarning -W error::DeprecationWarning:agy_eval.* --cov=agy_eval --cov-fail-under=75"
 markers = [
     "live_host: tests exercising live host hooks under ~/.gemini/config/scripts",
     "mutation: isolated temp-copy fail-closed mutation self-tests",
