@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LIVE_BLIND_JUDGE = REPO_ROOT / "agy_eval" / "scorers" / "blind_judge.py"
 
@@ -125,6 +127,7 @@ def run_mutant_check(name: str, target: str, replacement: str, test_expr: str) -
     assert _sha256(LIVE_BLIND_JUDGE) == live_before, "Live blind_judge.py was unexpectedly modified"
 
 
+@pytest.mark.mutation
 def test_fail_closed_judge_mutants_are_killed() -> None:
     """Both NaN logprob and HTTP-500 fail-closed mutants must break the suite."""
     for name, target, replacement, test_expr in MUTANTS:

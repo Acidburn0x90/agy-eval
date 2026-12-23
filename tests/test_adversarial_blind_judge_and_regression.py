@@ -473,21 +473,29 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     assert concurrency.get("group") == "${{ github.workflow }}-${{ github.ref }}"
     assert concurrency.get("cancel-in-progress") is True
 
-    # Verify Python 3.12 + 3.13 matrix with fail-fast: false
-    job = doc["jobs"]["test"]
+    # Verify shared lint job + test matrix (needs: lint, Python 3.12 + 3.13, fail-fast: false)
+    jobs = doc["jobs"]
+    assert "lint" in jobs, "CI must define a shared lint job"
+    assert "test" in jobs, "CI must define a test job"
+    lint_job = jobs["lint"]
+    job = jobs["test"]
+    needs = job.get("needs")
+    assert needs == "lint" or (isinstance(needs, list) and "lint" in needs), (
+        "test matrix job must depend on shared lint job (needs: lint)"
+    )
     strategy = job.get("strategy", {})
     assert strategy.get("fail-fast") is False
     py_versions = strategy.get("matrix", {}).get("python-version", [])
     assert py_versions == ["3.12", "3.13"]
 
-    # Verify EVERY GitHub Action `uses:` is pinned to a 40-char commit SHA with `# vX.Y.Z` comment
+    # Verify EVERY GitHub Action `uses:` across all jobs is pinned to a 40-char SHA with `# vX.Y.Z`
     sha_uses_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
     sha_line_re = re.compile(
         r"uses:\s*[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}\s+#\s*v\d+\.\d+\.\d+"
     )
-    steps = job["steps"]
-    uses_steps = [step for step in steps if "uses" in step]
-    assert len(uses_steps) >= 2
+    all_steps = [*lint_job["steps"], *job["steps"]]
+    uses_steps = [step for step in all_steps if "uses" in step]
+    assert len(uses_steps) >= 4
     for step in uses_steps:
         uses_val = str(step["uses"])
         assert sha_uses_re.match(uses_val), f"Action must be pinned to 40-char SHA: {uses_val!r}"
@@ -499,6 +507,7 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     assert "astral-sh/setup-uv@v" not in wf_text
 
     # Verify SHA-pinned astral-sh/setup-uv with activate-environment & cache keyed on pyproject.toml
+    steps = job["steps"]
     uv_steps = [
         step
         for step in steps
@@ -516,10 +525,11 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     # invoking bare `uv venv` without --clear fails with exit code 2.
     assert "uv venv" not in wf_text or "--clear" in wf_text
 
-    # Verify pinned rhysd/actionlint static validation step (no mutable third-party action)
+    # Verify pinned rhysd/actionlint + exact-pinned uvx ruff==0.17.8 live in shared lint job
+    lint_steps = lint_job["steps"]
     actionlint_steps = [
         step
-        for step in steps
+        for step in lint_steps
         if "actionlint" in str(step.get("name", "")).lower()
     ]
     assert len(actionlint_steps) == 1
@@ -530,17 +540,29 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     assert "sha256sum -c" in al_run
     assert "actionlint" in al_run
 
-    # Verify ruff check step and fail-closed mutation self-test step in CI
-    run_blobs = [str(step.get("run", "")) for step in steps]
-    assert any("ruff check" in blob for blob in run_blobs), "CI must run ruff check"
-    assert any("test_mutation_self_test.py" in blob for blob in run_blobs), (
-        "CI must run deterministic fail-closed mutation self-test"
+    lint_blobs = [str(step.get("run", "")) for step in lint_steps]
+    assert any("uvx ruff==0.17.8 check" in blob for blob in lint_blobs), (
+        "Shared lint job must run exact-pinned uvx ruff==0.17.8 check"
     )
 
-    # Verify pyproject.toml enforces strict pytest flags, -n auto, coverage floor, dev deps, and ruff
+    # Verify main pytest excludes mutation and mutation self-test runs once via -m mutation
+    run_blobs = [str(step.get("run", "")) for step in steps]
+    assert any("not live_host and not mutation" in blob for blob in run_blobs), (
+        "CI pytest coverage step must exclude live_host and mutation"
+    )
+    mutation_steps = [step for step in steps if "-m mutation" in str(step.get("run", ""))]
+    assert len(mutation_steps) == 1, "CI must run deterministic fail-closed mutation self-test via -m mutation"
+    assert "matrix.python-version" in str(mutation_steps[0].get("if", "")), (
+        "Mutation self-test should be gated to run once across the Python matrix"
+    )
+
+    # Verify pyproject.toml enforces strict pytest flags, markers, -n auto, coverage floor, dev deps, and ruff
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     dev_deps = set(pyproject["project"]["optional-dependencies"]["dev"])
     assert {"pytest", "pytest-xdist", "pytest-cov", "ruff"}.issubset(dev_deps)
+
+    markers = [str(m) for m in pyproject["tool"]["pytest"]["ini_options"].get("markers", [])]
+    assert any(m.startswith("mutation:") for m in markers), "pyproject.toml must register mutation marker"
 
     addopts = str(pyproject["tool"]["pytest"]["ini_options"].get("addopts", ""))
     for flag in (
@@ -554,10 +576,21 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
         "--cov-fail-under=",
     ):
         assert flag in addopts, f"pyproject.toml addopts missing {flag!r}"
+    cov_match = re.search(r"--cov-fail-under=(\d+)", addopts)
+    assert cov_match is not None and int(cov_match.group(1)) >= 62
 
     ruff_lint = pyproject["tool"]["ruff"]["lint"]
     assert set(ruff_lint.get("select", [])) >= {"E", "F", "W", "B", "S"}
     assert ruff_lint.get("per-file-ignores") == {"tests/**": ["S101"]}
+
+    # Verify SECURITY.md and .github/dependabot.yml governance files
+    assert (REPO_ROOT / "SECURITY.md").is_file(), "Missing SECURITY.md"
+    dep_path = REPO_ROOT / ".github" / "dependabot.yml"
+    assert dep_path.is_file(), "Missing .github/dependabot.yml"
+    dep_doc = yaml.safe_load(dep_path.read_text(encoding="utf-8"))
+    ecosystems = {u["package-ecosystem"]: u["schedule"]["interval"] for u in dep_doc["updates"]}
+    assert ecosystems.get("github-actions") == "weekly"
+    assert ecosystems.get("uv") == "weekly"
 
     # Verify README.md includes the CI status badge
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
