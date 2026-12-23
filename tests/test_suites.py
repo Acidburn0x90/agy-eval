@@ -29,8 +29,8 @@ def test_regression_suite_executes_and_passes_all_invariants(tmp_path: Path) -> 
     assert eval_log.location and Path(eval_log.location).is_file()
 
     summary = summarize_eval_log(eval_log, k=2)
-    assert summary["unique_samples"] == 8
-    assert summary["total_trials"] == 16
+    assert summary["unique_samples"] == 24
+    assert summary["total_trials"] == 48
     assert summary["pass_rate"] == pytest.approx(1.0)
     assert summary["pass_at_k"] == pytest.approx(1.0)
     assert summary["pass_pow_k"] == pytest.approx(1.0)
@@ -57,12 +57,12 @@ def test_regression_ablation_detects_missing_token_guard(tmp_path: Path) -> None
     abl_summary = summarize_eval_log(abl_logs[0], k=1)
     delta = compute_ablation_delta(base_summary, abl_summary, "token-budget-guard")
 
-    # 3 protective token_guard checks (deny lockfile, deny .venv, auto-window) fail when ablated
+    # 10 protective token_guard checks (3 core + 7 imported suite cases) fail when ablated
     assert base_summary["pass_rate"] == pytest.approx(1.0)
-    assert abl_summary["pass_rate"] == pytest.approx(5 / 8, abs=1e-4)
+    assert abl_summary["pass_rate"] == pytest.approx(14 / 24, abs=1e-4)
     assert delta["verdict"] == "KEEP"
-    assert delta["delta_pass_rate"] == pytest.approx(-0.375, abs=1e-4)
-    assert len(delta["changed_samples"]) == 3
+    assert delta["delta_pass_rate"] == pytest.approx(-10 / 24, abs=1e-4)
+    assert len(delta["changed_samples"]) == 10
 
 
 @solver

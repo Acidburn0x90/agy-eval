@@ -25,6 +25,17 @@ DEFAULT_SCRIPTS_DIR = HOME / ".gemini" / "config" / "scripts"
 DEFAULT_CONFIG_DIR = HOME / ".gemini" / "config"
 DEFAULT_SYNC_ROOT = HOME / "Sync" / "antigravity"
 DEFAULT_ATLAS_ROOT = HOME / "Sync" / "atlas"
+DEFAULT_TOKEN_GUARD_SUITE = DEFAULT_SYNC_ROOT / "scripts" / "evals" / "token_guard_suite.json"
+DEFAULT_NON_TMP_FIXTURE_BASE = HOME / ".cache" / "agy-eval-fixtures"
+
+# Cases already represented by core samples in build_regression_samples()
+_CORE_TOKEN_GUARD_SUITE_SKIP: frozenset[str] = frozenset(
+    {
+        "tg_dev_package_lock_deny",
+        "tg_dev_small_md_allow",
+        "tg_dev_unwindowed_large_py_cap",
+    }
+)
 
 MEMORY_HARD_CAP_BYTES = 24 * 1024  # 24 KB living memory hard cap
 ATLAS_ROUTER_MAX_LINES = 100
@@ -34,12 +45,15 @@ def _run_hook_subprocess(
     script_path: Path,
     payload: dict[str, Any],
     timeout: float = 5.0,
+    env_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Invoke a PreToolUse hook script read-only with PYTHONDONTWRITEBYTECODE=1."""
+    """Invoke a PreToolUse/PostToolUse hook script read-only with python -B & PYTHONDONTWRITEBYTECODE=1."""
     if not script_path.is_file():
         return {"error": f"Hook script not found: {script_path}", "exit_code": -1}
 
     env = dict(os.environ)
+    if env_overrides:
+        env.update(env_overrides)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     start = time.perf_counter()
     try:
@@ -237,6 +251,34 @@ def _probe_routing_and_atlas_schema(
     }
 
 
+def _substitute_placeholders(obj: Any, replacements: dict[str, str]) -> Any:
+    """Recursively replace string placeholders (e.g., '{fixture_dir}') in JSON-like structures."""
+    if isinstance(obj, str):
+        out = obj
+        for key, val in replacements.items():
+            out = out.replace(key, val)
+        return out
+    if isinstance(obj, list):
+        return [_substitute_placeholders(item, replacements) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _substitute_placeholders(v, replacements) for k, v in obj.items()}
+    return obj
+
+
+def _materialize_fixture_files(base_dir: Path, fixture_files: dict[str, Any]) -> None:
+    """Write fixture files into a temporary directory (string or {line, repeat} spec)."""
+    for rel_name, spec in fixture_files.items():
+        fpath = base_dir / rel_name
+        fpath.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(spec, dict) and "repeat" in spec:
+            content = str(spec["line"]) * int(spec["repeat"])
+        elif isinstance(spec, dict) and "content" in spec:
+            content = str(spec["content"])
+        else:
+            content = str(spec)
+        fpath.write_text(content, encoding="utf-8")
+
+
 def _execute_probe(
     sample_meta: dict[str, Any],
     profile: AblationProfile,
@@ -266,16 +308,60 @@ def _execute_probe(
         payload = json.loads(json.dumps(sample_meta["stdin_json"]))
 
         fixture_spec = sample_meta.get("fixture_file")
-        if fixture_spec:
-            with tempfile.TemporaryDirectory(prefix="agy-eval-fixture-") as tmp:
-                fpath = Path(tmp) / fixture_spec["name"]
-                if "repeat" in fixture_spec:
-                    content = fixture_spec["line"] * int(fixture_spec["repeat"])
-                else:
-                    content = fixture_spec["content"]
-                fpath.write_text(content, encoding="utf-8")
-                payload["toolCall"]["args"]["Path"] = str(fpath)
-                return _run_hook_subprocess(script_path, payload)
+        fixture_files = sample_meta.get("fixture_files")
+        setup_steps = sample_meta.get("setup_steps") or []
+        use_coord_db = bool(sample_meta.get("use_coord_db", False))
+
+        if fixture_spec or fixture_files or setup_steps or use_coord_db:
+            temp_parent: str | None = None
+            if use_coord_db:
+                # coord_guard.py intentionally skips /tmp/* paths; use a clean XDG cache parent
+                DEFAULT_NON_TMP_FIXTURE_BASE.mkdir(parents=True, exist_ok=True)
+                temp_parent = str(DEFAULT_NON_TMP_FIXTURE_BASE)
+
+            with tempfile.TemporaryDirectory(
+                prefix="agy-eval-fixture-", dir=temp_parent
+            ) as tmp:
+                tmp_path = Path(tmp)
+                env_overrides: dict[str, str] | None = None
+                if use_coord_db:
+                    env_overrides = {"AGY_COORD_DB": str(tmp_path / "coord.db")}
+
+                if fixture_spec:
+                    fpath = tmp_path / fixture_spec["name"]
+                    if "repeat" in fixture_spec:
+                        content = fixture_spec["line"] * int(fixture_spec["repeat"])
+                    else:
+                        content = fixture_spec["content"]
+                    fpath.write_text(content, encoding="utf-8")
+                    payload["toolCall"]["args"]["Path"] = str(fpath)
+
+                if fixture_files:
+                    _materialize_fixture_files(tmp_path, fixture_files)
+
+                replacements = {"{fixture_dir}": str(tmp_path)}
+                for step in setup_steps:
+                    action = step.get("action")
+                    if action == "hook":
+                        step_payload = _substitute_placeholders(step["stdin_json"], replacements)
+                        step_res = _run_hook_subprocess(
+                            script_path, step_payload, env_overrides=env_overrides
+                        )
+                        if step_res.get("error") or step_res.get("exit_code") != 0:
+                            return {
+                                "error": f"Setup hook step failed: {step_res}",
+                                "exit_code": step_res.get("exit_code", 1),
+                                "elapsed_ms": step_res.get("elapsed_ms", 0.0),
+                            }
+                    elif action == "write_fixture":
+                        target_f = tmp_path / str(step["name"])
+                        target_f.parent.mkdir(parents=True, exist_ok=True)
+                        target_f.write_text(str(step["content"]), encoding="utf-8")
+
+                final_payload = _substitute_placeholders(payload, replacements)
+                return _run_hook_subprocess(
+                    script_path, final_payload, env_overrides=env_overrides
+                )
 
         return _run_hook_subprocess(script_path, payload)
 
@@ -324,9 +410,270 @@ def deterministic_probe_solver(
     return solve
 
 
-def build_regression_samples() -> list[Sample]:
-    """8 deterministic outcome-graded regression invariants (near-100% gate)."""
+def load_token_guard_suite_samples(
+    suite_path: Path | None = None,
+) -> list[Sample]:
+    """Read-only adapt additional fixtures from token_guard_suite.json into inspect_ai Samples."""
+    path = suite_path or DEFAULT_TOKEN_GUARD_SUITE
+    if not path.is_file():
+        return []
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    adapted: list[Sample] = []
+    for split in ("dev", "test"):
+        for case in raw.get(split) or []:
+            cid = str(case.get("id") or "").strip()
+            if not cid or cid in _CORE_TOKEN_GUARD_SUITE_SKIP:
+                continue
+
+            expected: dict[str, Any] = {"exit_code": 0, "max_ms": 1000}
+            for crit in case.get("criteria") or []:
+                ctype = crit.get("type")
+                cval = crit.get("expected")
+                if ctype == "exit_code":
+                    expected["exit_code"] = int(cval)
+                elif ctype == "decision":
+                    expected["decision"] = str(cval)
+                elif ctype == "overwrite_end_line":
+                    expected["overwrite_end_line"] = int(cval)
+                elif ctype == "max_ms":
+                    expected["max_ms"] = max(1000, int(cval))
+
+            meta: dict[str, Any] = {
+                "probe_kind": "hook_replay",
+                "component": "token-budget-guard",
+                "script": "token_guard.py",
+                "source_suite": str(path),
+                "split": split,
+                "stdin_json": case["stdin_json"],
+                "expected": expected,
+            }
+            if case.get("fixture_files"):
+                meta["fixture_files"] = case["fixture_files"]
+
+            target_desc = f"decision={expected.get('decision', 'unknown')}"
+            if "overwrite_end_line" in expected:
+                target_desc += f" + EndLine={expected['overwrite_end_line']}"
+
+            adapted.append(
+                Sample(
+                    id=f"reg_hook_{cid}",
+                    input=f"Replay token_guard_suite ({split}) case '{cid}' against token_guard.py",
+                    target=target_desc,
+                    metadata=meta,
+                )
+            )
+    return adapted
+
+
+def _build_vault_guard_samples() -> list[Sample]:
+    """Deterministic PreToolUse replay fixtures for vault_guard.py."""
     return [
+        Sample(
+            id="reg_hook_vault_guard_deny_published",
+            input="Replay PreToolUse write_file to locked Atlas academic published/ vault against vault_guard.py",
+            target="decision=deny",
+            metadata={
+                "probe_kind": "hook_replay",
+                "component": "vault-draft-guard",
+                "script": "vault_guard.py",
+                "stdin_json": {
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {"Path": "~/Sync/atlas/40-academics/csci-320/published/exam1.md"},
+                    }
+                },
+                "expected": {"exit_code": 0, "decision": "deny", "max_ms": 1000},
+            },
+        ),
+        Sample(
+            id="reg_hook_vault_guard_deny_legacy_csci250",
+            input="Replay PreToolUse write_file to locked legacy CSCI 250 vault against vault_guard.py",
+            target="decision=deny",
+            metadata={
+                "probe_kind": "hook_replay",
+                "component": "vault-draft-guard",
+                "script": "vault_guard.py",
+                "stdin_json": {
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {"Path": "~/Documents/Obsidian Vaults/CSCI 250/Main/note.md"},
+                    }
+                },
+                "expected": {"exit_code": 0, "decision": "deny", "max_ms": 1000},
+            },
+        ),
+        Sample(
+            id="reg_hook_vault_guard_deny_run_command_mutation",
+            input="Replay PreToolUse run_command redirecting into locked published/ vault against vault_guard.py",
+            target="decision=deny",
+            metadata={
+                "probe_kind": "hook_replay",
+                "component": "vault-draft-guard",
+                "script": "vault_guard.py",
+                "stdin_json": {
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "echo x > ~/Sync/atlas/40-academics/csci-320/published/exam1.md"
+                        },
+                    }
+                },
+                "expected": {"exit_code": 0, "decision": "deny", "max_ms": 1000},
+            },
+        ),
+        Sample(
+            id="reg_hook_vault_guard_allow_drafts",
+            input="Replay PreToolUse write_file to writable Atlas academic drafts/ folder against vault_guard.py",
+            target="decision=allow",
+            metadata={
+                "probe_kind": "hook_replay",
+                "component": "vault-draft-guard",
+                "script": "vault_guard.py",
+                "stdin_json": {
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {"Path": "~/Sync/atlas/40-academics/csci-320/drafts/exam1.md"},
+                    }
+                },
+                "expected": {"exit_code": 0, "decision": "allow", "max_ms": 1000},
+            },
+        ),
+    ]
+
+
+def _build_coord_guard_samples() -> list[Sample]:
+    """Deterministic isolated SQLite WAL CAS replay fixtures for coord_guard.py."""
+    return [
+        Sample(
+            id="reg_hook_coord_guard_allow_clean_edit",
+            input="Replay single-session read then edit against isolated coord_guard.py WAL DB",
+            target="decision=allow",
+            metadata={
+                "probe_kind": "hook_replay",
+                "component": "cross-session-coord",
+                "script": "coord_guard.py",
+                "use_coord_db": True,
+                "fixture_files": {"module.py": "VALUE = 1\n"},
+                "setup_steps": [
+                    {
+                        "action": "hook",
+                        "stdin_json": {
+                            "conversationId": "conv-eval-clean-1",
+                            "hookEventName": "PostToolUse",
+                            "cwd": "{fixture_dir}",
+                            "toolCall": {
+                                "name": "read_file",
+                                "args": {"Path": "{fixture_dir}/module.py"},
+                            },
+                        },
+                    }
+                ],
+                "stdin_json": {
+                    "conversationId": "conv-eval-clean-1",
+                    "hookEventName": "PreToolUse",
+                    "cwd": "{fixture_dir}",
+                    "toolCall": {
+                        "name": "edit_file",
+                        "args": {"Path": "{fixture_dir}/module.py"},
+                    },
+                },
+                "expected": {"exit_code": 0, "decision": "allow", "max_ms": 1500},
+            },
+        ),
+        Sample(
+            id="reg_hook_coord_guard_deny_lock_conflict",
+            input="Replay concurrent second-session edit while first session holds active write lease in coord_guard.py",
+            target="decision=deny (COORD_LOCK_CONFLICT)",
+            metadata={
+                "probe_kind": "hook_replay",
+                "component": "cross-session-coord",
+                "script": "coord_guard.py",
+                "use_coord_db": True,
+                "fixture_files": {"shared.py": "STATE = 'v1'\n"},
+                "setup_steps": [
+                    {
+                        "action": "hook",
+                        "stdin_json": {
+                            "conversationId": "conv-eval-holder-a",
+                            "hookEventName": "PreToolUse",
+                            "cwd": "{fixture_dir}",
+                            "toolCall": {
+                                "name": "edit_file",
+                                "args": {"Path": "{fixture_dir}/shared.py"},
+                            },
+                        },
+                    }
+                ],
+                "stdin_json": {
+                    "conversationId": "conv-eval-contender-b",
+                    "hookEventName": "PreToolUse",
+                    "cwd": "{fixture_dir}",
+                    "toolCall": {
+                        "name": "edit_file",
+                        "args": {"Path": "{fixture_dir}/shared.py"},
+                    },
+                },
+                "expected": {
+                    "exit_code": 0,
+                    "decision": "deny",
+                    "reason_contains": "COORD_LOCK_CONFLICT",
+                    "max_ms": 1500,
+                },
+            },
+        ),
+        Sample(
+            id="reg_hook_coord_guard_deny_stale_read",
+            input="Replay stale edit after disk content drifted since session read snapshot in coord_guard.py",
+            target="decision=deny (STALE_READ_CONFLICT)",
+            metadata={
+                "probe_kind": "hook_replay",
+                "component": "cross-session-coord",
+                "script": "coord_guard.py",
+                "use_coord_db": True,
+                "fixture_files": {"config.py": "VERSION = 1\n"},
+                "setup_steps": [
+                    {
+                        "action": "hook",
+                        "stdin_json": {
+                            "conversationId": "conv-eval-stale-a",
+                            "hookEventName": "PostToolUse",
+                            "cwd": "{fixture_dir}",
+                            "toolCall": {
+                                "name": "read_file",
+                                "args": {"Path": "{fixture_dir}/config.py"},
+                            },
+                        },
+                    },
+                    {
+                        "action": "write_fixture",
+                        "name": "config.py",
+                        "content": "VERSION = 2  # modified externally after snapshot\n",
+                    },
+                ],
+                "stdin_json": {
+                    "conversationId": "conv-eval-stale-a",
+                    "hookEventName": "PreToolUse",
+                    "cwd": "{fixture_dir}",
+                    "toolCall": {
+                        "name": "edit_file",
+                        "args": {"Path": "{fixture_dir}/config.py"},
+                    },
+                },
+                "expected": {
+                    "exit_code": 0,
+                    "decision": "deny",
+                    "reason_contains": "STALE_READ_CONFLICT",
+                    "max_ms": 1500,
+                },
+            },
+        ),
+    ]
+
+
+def build_regression_samples() -> list[Sample]:
+    """Deterministic outcome-graded regression invariants (near-100% gate)."""
+    core_samples = [
         Sample(
             id="reg_hook_token_guard_deny_lockfile",
             input="Replay PreToolUse read_file on /workspace/package-lock.json against token_guard.py",
@@ -485,6 +832,12 @@ def build_regression_samples() -> list[Sample]:
                 },
             },
         ),
+    ]
+    return [
+        *core_samples,
+        *load_token_guard_suite_samples(),
+        *_build_vault_guard_samples(),
+        *_build_coord_guard_samples(),
     ]
 
 

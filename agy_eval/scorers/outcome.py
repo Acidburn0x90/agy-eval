@@ -51,10 +51,26 @@ def grade_outcome_record(
                 f"overwrite mismatch: expected {expected['overwrite_equals']!r}, got {actual_ow!r}"
             )
 
+    if "overwrite_end_line" in expected:
+        actual_ow = outcome.get("overwrite")
+        actual_end = actual_ow.get("EndLine") if isinstance(actual_ow, dict) else None
+        if actual_end != expected["overwrite_end_line"]:
+            failures.append(
+                f"overwrite EndLine mismatch: expected {expected['overwrite_end_line']!r}, got {actual_end!r}"
+            )
+
     if expected.get("forbid_overwrite"):
         if outcome.get("overwrite") is not None:
             failures.append(
                 f"Expected no overwrite, but got {outcome.get('overwrite')!r}"
+            )
+
+    if "reason_contains" in expected:
+        actual_reason = str(outcome.get("reason") or "")
+        needle = str(expected["reason_contains"])
+        if needle not in actual_reason:
+            failures.append(
+                f"reason mismatch: expected substring {needle!r} in {actual_reason!r}"
             )
 
     if "max_ms" in expected:

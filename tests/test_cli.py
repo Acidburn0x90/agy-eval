@@ -57,7 +57,8 @@ def test_cli_run_regression_ablation_json_and_zero_pycache(tmp_path: Path) -> No
     delta = data["ablation"]["deltas"][0]
     assert delta["ablated_component"] == "polkit-sudo-rewrite"
     assert delta["verdict"] == "KEEP"
-    assert delta["delta_pass_rate"] == -0.25
+    assert delta["delta_pass_rate"] == round(-2 / base_run["unique_samples"], 4)
+    assert len(delta["changed_samples"]) == 2
 
     # Zero pollution invariant on ~/Sync/antigravity/scripts/__pycache__
     assert not SCRIPTS_PYCACHE.exists()

@@ -238,3 +238,94 @@ def compute_ablation_delta(
         "rationale": rationale,
         "changed_samples": changed_samples,
     }
+
+
+def rank_rule_roi_sweep(
+    baseline: dict[str, Any],
+    rule_ablations: list[tuple[str, int, dict[str, Any]]],
+) -> dict[str, Any]:
+    """Compute and rank per-rule ablation token ROI against a shared baseline.
+
+    Args:
+        baseline: Baseline EvalLog summary dict.
+        rule_ablations: Sequence of (rule_name, tokens_saved_est, ablated_summary).
+
+    Ordering:
+        Most essential protective rules first (most negative delta_pass_rate,
+        then most negative delta_pass_pow_k), followed by zero/positive-delta
+        pruning candidates ordered by largest tokens_saved descending.
+    """
+    rows: list[dict[str, Any]] = []
+    for rule_name, tokens_saved, ablated_summary in rule_ablations:
+        delta = compute_ablation_delta(
+            baseline=baseline,
+            ablated=ablated_summary,
+            ablated_component=rule_name,
+            prompt_tokens_saved_est=tokens_saved,
+        )
+        impact_per_100_tok = round(
+            ((-delta["delta_pass_rate"]) / max(1, tokens_saved)) * 100.0, 4
+        ) + 0.0
+        rows.append(
+            {
+                "rule": rule_name,
+                "baseline_pass_rate": delta["baseline_pass_rate"],
+                "ablated_pass_rate": delta["ablated_pass_rate"],
+                "delta_pass_rate": delta["delta_pass_rate"],
+                "baseline_pass_at_k": delta["baseline_pass_at_k"],
+                "ablated_pass_at_k": delta["ablated_pass_at_k"],
+                "delta_pass_at_k": delta["delta_pass_at_k"],
+                "baseline_pass_pow_k": delta["baseline_pass_pow_k"],
+                "ablated_pass_pow_k": delta["ablated_pass_pow_k"],
+                "delta_pass_pow_k": delta["delta_pass_pow_k"],
+                "tokens_saved": tokens_saved,
+                "impact_per_100_tok": impact_per_100_tok,
+                "verdict": delta["verdict"],
+                "rationale": delta["rationale"],
+                "changed_samples": delta["changed_samples"],
+            }
+        )
+
+    rows.sort(
+        key=lambda r: (
+            r["delta_pass_rate"],
+            r["delta_pass_pow_k"],
+            r["delta_pass_at_k"],
+            -r["tokens_saved"],
+            r["rule"],
+        )
+    )
+    for idx, row in enumerate(rows, start=1):
+        row["rank"] = idx
+
+    prune_candidates = [
+        r["rule"]
+        for r in sorted(
+            (r for r in rows if r["verdict"] == "CANDIDATE_PRUNE"),
+            key=lambda x: (-x["tokens_saved"], x["rule"]),
+        )
+    ]
+    keep_rules = [r["rule"] for r in rows if r["verdict"] == "KEEP"]
+    neutral_rules = [r["rule"] for r in rows if r["verdict"] == "NEUTRAL"]
+    total_prunable_tokens_est = sum(
+        r["tokens_saved"] for r in rows if r["verdict"] == "CANDIDATE_PRUNE"
+    )
+
+    return {
+        "baseline": {
+            "task": baseline.get("task", "unknown"),
+            "model": baseline.get("model", "unknown"),
+            "k": baseline.get("k", 1),
+            "pass_rate": baseline["pass_rate"],
+            "pass_at_k": baseline["pass_at_k"],
+            "pass_pow_k": baseline["pass_pow_k"],
+            "total_passed": baseline.get("total_passed"),
+            "total_trials": baseline.get("total_trials"),
+            "log_location": baseline.get("log_location"),
+        },
+        "ranked_rules": rows,
+        "keep_rules": keep_rules,
+        "prune_candidates": prune_candidates,
+        "neutral_rules": neutral_rules,
+        "total_prunable_tokens_est": total_prunable_tokens_est,
+    }

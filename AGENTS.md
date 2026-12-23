@@ -8,17 +8,20 @@
 - `agy_eval/scorers/outcome.py` — Deterministic state/outcome `inspect_ai` scorer (no prose regex).
 - `agy_eval/scorers/blind_judge.py` — Strictly blind `$0` local calibrated judge adapter (`http://127.0.0.1:11437/v1`, graceful offline/mock fallback).
 - `agy_eval/local_model.py` — `inspect_ai` `@modelapi("local-openai")` provider backed by `httpx`.
-- `agy_eval/metrics.py` — `pass@k`, `pass^k`, `EvalLog` aggregation, and ablation deltas.
-- `agy_eval/ablation.py` — Modular harness component ablation registry.
-- `agy_eval/cli.py` — Thin CLI (`list`, `run`, `view`) invoked by `~/.local/bin/agy-eval`.
+- `agy_eval/metrics.py` — `pass@k`, `pass^k`, `EvalLog` aggregation, ablation deltas, and per-rule ROI ranking.
+- `agy_eval/calibration.py` — Blind-judge calibration (`P(PASS)` vs golden set, Brier/ECE, optimal `pass_threshold`) and JEV confidence-threshold (`tau`) sweep.
+- `agy_eval/ablation.py` — Modular harness component ablation registry (`token-budget-guard`, `polkit-sudo-rewrite`, `vault-draft-guard`, `cross-session-coord`, prompt rules).
+- `agy_eval/cli.py` — Thin CLI (`list`, `run`, `sweep`, `calibrate`, `view`) invoked by `~/.local/bin/agy-eval`.
 - `tests/` — Pytest unit and integration tests.
 
 ## Commands
 - Run tests: `.venv/bin/pytest`
 - List suites: `agy-eval list`
-- Run regression: `agy-eval run --suite regression --trials 3 --json`
+- Run regression: `agy-eval run --suite regression --trials 1 --fail-below 1.0 --json`
 - Run capability: `agy-eval run --suite capability --trials 2 --json`
 - Run ablation: `agy-eval run --suite regression --ablate token-budget-guard --json`
+- Run per-rule ROI sweep: `agy-eval sweep --trials 2 --json`
+- Run judge calibration & JEV tau report: `agy-eval calibrate --json`
 - View logs: `agy-eval view`
 
 ## Invariants

@@ -34,6 +34,8 @@ HARNESS_RULE_BLOCKS: dict[str, str] = {
 HOOK_COMPONENTS: dict[str, str] = {
     "token-budget-guard": "PreToolUse hook (token_guard.py) denying lockfiles/.venv and auto-windowing large files.",
     "polkit-sudo-rewrite": "PreToolUse hook (polkit_guard.py) blocking sudo -S/NOPASSWD and rewriting sudo to pkexec.",
+    "vault-draft-guard": "PreToolUse hook (vault_guard.py) protecting published Atlas academic vaults and legacy CSCI 250.",
+    "cross-session-coord": "PreToolUse/PostToolUse hook (coord_guard.py) blocking concurrent write leases and stale edits via SQLite WAL CAS.",
 }
 
 RULE_GROUP_ALIASES: dict[str, tuple[str, ...]] = {
