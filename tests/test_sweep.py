@@ -68,7 +68,7 @@ def test_rank_rule_roi_sweep_orders_by_impact_and_identifies_prune_candidates() 
 
 
 def test_cli_sweep_mock_json(tmp_path: Path) -> None:
-    proc = subprocess.run(
+    proc = subprocess.run(  # noqa: S603
         [
             *CLI_CMD,
             "sweep",
@@ -82,7 +82,7 @@ def test_cli_sweep_mock_json(tmp_path: Path) -> None:
             str(tmp_path),
             "--json",
         ],
-        cwd="/tmp",
+        cwd=str(tmp_path),
         text=True,
         capture_output=True,
         check=False,

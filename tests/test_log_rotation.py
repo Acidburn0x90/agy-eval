@@ -80,7 +80,7 @@ def test_cli_regression_shorthand_and_sweep_k_max_logs_and_thresholds(tmp_path: 
     for i in range(4):
         _touch_eval(tmp_path, f"old_{i:02d}.eval", base_ts + i * 10)
 
-    proc = subprocess.run(
+    proc = subprocess.run(  # noqa: S603
         [
             *CLI_CMD,
             "regression",
@@ -90,7 +90,7 @@ def test_cli_regression_shorthand_and_sweep_k_max_logs_and_thresholds(tmp_path: 
             "2",
             "--json",
         ],
-        cwd="/tmp",
+        cwd=str(tmp_path),
         text=True,
         capture_output=True,
         check=False,
@@ -105,7 +105,7 @@ def test_cli_regression_shorthand_and_sweep_k_max_logs_and_thresholds(tmp_path: 
 
     # Sweep with --k alias, calibrated overrides, and --max-logs 1
     sweep_dir = tmp_path / "sweep"
-    proc2 = subprocess.run(
+    proc2 = subprocess.run(  # noqa: S603
         [
             *CLI_CMD,
             "sweep",
@@ -127,7 +127,7 @@ def test_cli_regression_shorthand_and_sweep_k_max_logs_and_thresholds(tmp_path: 
             str(sweep_dir),
             "--json",
         ],
-        cwd="/tmp",
+        cwd=str(tmp_path),
         text=True,
         capture_output=True,
         check=False,

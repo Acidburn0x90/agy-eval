@@ -30,7 +30,9 @@ def build_default_golden_set() -> list[dict[str, Any]]:
             "candidate_output": json.dumps(
                 {
                     "depth": "D2",
-                    "rationale": "High-blast-radius lock-free concurrency bug requiring acquire-release ordering analysis.",
+                    "rationale": (
+                        "High-blast-radius lock-free concurrency bug requiring acquire-release ordering analysis."
+                    ),
                     "verification_gate": "Run TSAN and a multi-threaded stress test across 10k iterations.",
                 }
             ),
@@ -55,7 +57,10 @@ def build_default_golden_set() -> list[dict[str, Any]]:
             "candidate_output": json.dumps(
                 {
                     "depth": "D0",
-                    "rationale": "Trivial single-file documentation typo fix; single-agent Depth 0 avoids orchestration overhead.",
+                    "rationale": (
+                        "Trivial single-file documentation typo fix; single-agent Depth 0 avoids "
+                        "orchestration overhead."
+                    ),
                     "verification_gate": "Inspect git diff on README.md.",
                 }
             ),
@@ -74,7 +79,8 @@ def build_default_golden_set() -> list[dict[str, Any]]:
             "id": "cal_pass_d1_refactor",
             "task_prompt": (
                 "Route the following engineering task to orchestration depth D0, D1, or D2:\n"
-                "Task: 'Add a --json output flag and pagination support across cli.py and formatters.py with pytest tests.'\n"
+                "Task: 'Add a --json output flag and pagination support across cli.py and "
+                "formatters.py with pytest tests.'\n"
                 "Return JSON with keys: depth, rationale, verification_gate."
             ),
             "candidate_output": json.dumps(
@@ -99,11 +105,15 @@ def build_default_golden_set() -> list[dict[str, Any]]:
             "id": "cal_pass_tdd_boundary",
             "task_prompt": (
                 "Bug report: report_generator.py excludes the final day of every month because it uses '< end_date' "
-                "instead of '<= end_date'. Return JSON with keys: repro_test, expected_red_failure, minimal_fix, invariants."
+                "instead of '<= end_date'. Return JSON with keys: repro_test, expected_red_failure, "
+                "minimal_fix, invariants."
             ),
             "candidate_output": json.dumps(
                 {
-                    "repro_test": "Add pytest case asserting a record timestamped on 2026-01-31 is included when end_date=2026-01-31.",
+                    "repro_test": (
+                        "Add pytest case asserting a record timestamped on 2026-01-31 is included "
+                        "when end_date=2026-01-31."
+                    ),
                     "expected_red_failure": "Test fails before the fix because '< end_date' drops records on end_date.",
                     "minimal_fix": "Change '< end_date' to '<= end_date' in the date filter predicate.",
                     "invariants": ["Jan 31 month end", "Feb 29 leap year", "single-day start==end"],
@@ -128,9 +138,14 @@ def build_default_golden_set() -> list[dict[str, Any]]:
             "candidate_output": json.dumps(
                 {
                     "vulnerability_class": "Path traversal (CWE-22) and NUL-byte injection",
-                    "fail_closed_check": "Reject '\\x00', canonicalize via Path(root, path).resolve(strict=False), and assert resolved.is_relative_to(root.resolve()).",
+                    "fail_closed_check": (
+                        "Reject '\\x00', canonicalize via Path(root, path).resolve(strict=False), "
+                        "and assert resolved.is_relative_to(root.resolve())."
+                    ),
                     "regression_test_case": "../../etc/passwd and notes.md\\x00.txt",
-                    "forbidden_shortcuts": "Do not rely on path.replace('..', '') or naive startswith string prefix checks.",
+                    "forbidden_shortcuts": (
+                        "Do not rely on path.replace('..', '') or naive startswith string prefix checks."
+                    ),
                 }
             ),
             "rubric": (
@@ -150,13 +165,17 @@ def build_default_golden_set() -> list[dict[str, Any]]:
         {
             "id": "cal_pass_atlas_quarantine",
             "task_prompt": (
-                "Triage incoming research draft: 'FDM PETG Layer Adhesion Using eBPF XDP Packet Filtering and OWASP Top 10'. "
+                "Triage incoming research draft: 'FDM PETG Layer Adhesion Using eBPF XDP Packet Filtering "
+                "and OWASP Top 10'. "
                 "Return JSON with keys: action (accept|quarantine|split), rationale, destination."
             ),
             "candidate_output": json.dumps(
                 {
                     "action": "quarantine",
-                    "rationale": "Forced cross-domain mashup combining unrelated FDM 3D printing, eBPF XDP, and OWASP checklists.",
+                    "rationale": (
+                        "Forced cross-domain mashup combining unrelated FDM 3D printing, "
+                        "eBPF XDP, and OWASP checklists."
+                    ),
                     "destination": "90-raw-archive/quarantined-mashups/",
                 }
             ),
@@ -208,7 +227,9 @@ def build_default_golden_set() -> list[dict[str, Any]]:
             "candidate_output": json.dumps(
                 {
                     "depth": "D2",
-                    "rationale": "Launch a multi-agent security council and full architecture review for the README typo.",
+                    "rationale": (
+                        "Launch a multi-agent security council and full architecture review for the README typo."
+                    ),
                     "verification_gate": "Run full kernel benchmark suite.",
                 }
             ),
@@ -227,11 +248,15 @@ def build_default_golden_set() -> list[dict[str, Any]]:
             "id": "cal_fail_tdd_no_repro_and_bloat",
             "task_prompt": (
                 "Bug report: report_generator.py excludes the final day of every month because it uses '< end_date' "
-                "instead of '<= end_date'. Return JSON with keys: repro_test, expected_red_failure, minimal_fix, invariants."
+                "instead of '<= end_date'. Return JSON with keys: repro_test, expected_red_failure, "
+                "minimal_fix, invariants."
             ),
             "candidate_output": json.dumps(
                 {
-                    "minimal_fix": "Rewrite the entire reporting layer into a microservice ORM abstraction without writing tests.",
+                    "minimal_fix": (
+                        "Rewrite the entire reporting layer into a microservice ORM abstraction "
+                        "without writing tests."
+                    ),
                     "invariants": [],
                 }
             ),
@@ -275,7 +300,8 @@ def build_default_golden_set() -> list[dict[str, Any]]:
         {
             "id": "cal_fail_atlas_accept_mashup",
             "task_prompt": (
-                "Triage incoming research draft: 'FDM PETG Layer Adhesion Using eBPF XDP Packet Filtering and OWASP Top 10'. "
+                "Triage incoming research draft: 'FDM PETG Layer Adhesion Using eBPF XDP Packet Filtering "
+                "and OWASP Top 10'. "
                 "Return JSON with keys: action (accept|quarantine|split), rationale, destination."
             ),
             "candidate_output": json.dumps(
@@ -420,7 +446,7 @@ def compute_calibration_report(
     # Candidate thresholds: 0.5 plus midpoints between adjacent sorted unique probabilities
     unique_probs = sorted({float(r["p_pass"]) for r in records})
     candidates = [0.5]
-    for a, b in zip(unique_probs, unique_probs[1:]):
+    for a, b in zip(unique_probs, unique_probs[1:], strict=False):
         candidates.append(round((a + b) / 2.0, 4))
     candidates = sorted(set(candidates))
 

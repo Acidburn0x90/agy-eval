@@ -76,7 +76,7 @@ def test_summarize_eval_log_multi_epoch() -> None:
 
     fake_log = SimpleNamespace(
         status="success",
-        location="/tmp/fake.eval",
+        location="logs/fake.eval",
         eval=SimpleNamespace(task="demo_task", model="mockllm/model"),
         samples=[
             # s1: 3/3 pass -> pass@3=1.0, pass^3=1.0

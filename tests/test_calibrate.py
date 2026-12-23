@@ -113,7 +113,7 @@ def test_load_golden_set_from_custom_file(tmp_path: Path) -> None:
 
 
 def test_cli_calibrate_mock_and_custom_golden_json(tmp_path: Path) -> None:
-    proc = subprocess.run(
+    proc = subprocess.run(  # noqa: S603
         [
             *CLI_CMD,
             "calibrate",
@@ -121,7 +121,7 @@ def test_cli_calibrate_mock_and_custom_golden_json(tmp_path: Path) -> None:
             "mock",
             "--json",
         ],
-        cwd="/tmp",
+        cwd=str(tmp_path),
         text=True,
         capture_output=True,
         check=False,
@@ -138,7 +138,7 @@ def test_cli_calibrate_mock_and_custom_golden_json(tmp_path: Path) -> None:
     # Test with explicit --golden path
     golden_file = tmp_path / "golden.json"
     golden_file.write_text(json.dumps(build_default_golden_set()[:4]), encoding="utf-8")
-    proc2 = subprocess.run(
+    proc2 = subprocess.run(  # noqa: S603
         [
             *CLI_CMD,
             "calibrate",
@@ -148,7 +148,7 @@ def test_cli_calibrate_mock_and_custom_golden_json(tmp_path: Path) -> None:
             "mock",
             "--json",
         ],
-        cwd="/tmp",
+        cwd=str(tmp_path),
         text=True,
         capture_output=True,
         check=False,

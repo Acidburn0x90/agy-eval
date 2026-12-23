@@ -7,10 +7,8 @@ from inspect_ai.solver import generate, system_message
 
 from agy_eval.ablation import AblationProfile
 from agy_eval.scorers.blind_judge import (
-    DEFAULT_JEV_TAU,
     DEFAULT_JUDGE_MODEL,
     DEFAULT_JUDGE_URL,
-    DEFAULT_PASS_THRESHOLD,
     blind_judge_scorer,
     resolve_jev_tau,
     resolve_pass_threshold,

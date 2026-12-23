@@ -13,10 +13,10 @@ CLI_CMD = [str(WRAPPER)] if WRAPPER.is_file() else [sys.executable, "-B", "-m", 
 SCRIPTS_PYCACHE = Path.home() / "Sync" / "antigravity" / "scripts" / "__pycache__"
 
 
-def test_cli_list_json() -> None:
-    proc = subprocess.run(
+def test_cli_list_json(tmp_path: Path) -> None:
+    proc = subprocess.run(  # noqa: S603
         [*CLI_CMD, "list", "--json"],
-        cwd="/tmp",
+        cwd=str(tmp_path),
         text=True,
         capture_output=True,
         check=False,
@@ -30,7 +30,7 @@ def test_cli_list_json() -> None:
 
 @pytest.mark.live_host
 def test_cli_run_regression_ablation_json_and_zero_pycache(tmp_path: Path) -> None:
-    proc = subprocess.run(
+    proc = subprocess.run(  # noqa: S603
         [
             *CLI_CMD,
             "run",
@@ -44,7 +44,7 @@ def test_cli_run_regression_ablation_json_and_zero_pycache(tmp_path: Path) -> No
             str(tmp_path),
             "--json",
         ],
-        cwd="/tmp",
+        cwd=str(tmp_path),
         text=True,
         capture_output=True,
         check=False,
@@ -70,9 +70,9 @@ def test_cli_run_regression_ablation_json_and_zero_pycache(tmp_path: Path) -> No
 
 
 def test_cli_view_dry_run(tmp_path: Path) -> None:
-    proc = subprocess.run(
+    proc = subprocess.run(  # noqa: S603
         [*CLI_CMD, "view", "--log-dir", str(tmp_path), "--dry-run"],
-        cwd="/tmp",
+        cwd=str(tmp_path),
         text=True,
         capture_output=True,
         check=False,

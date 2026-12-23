@@ -17,11 +17,15 @@ concurrency:
 
 jobs:
   test:
-    name: Offline/Mock Pytest & Adversarial Blind-Judge Gate
+    name: "Offline/Mock Pytest & Blind-Judge Gate (Python ${{ matrix.python-version }})"
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
     steps:
       - name: Checkout agy-eval
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Lint workflows with actionlint
         shell: bash
@@ -39,17 +43,28 @@ jobs:
           tar -xzf "$archive" -C "$tmp_dir" actionlint
           "${tmp_dir}/actionlint"
 
-      - name: Set up uv and Python 3.12
-        uses: astral-sh/setup-uv@v5
+      - name: Set up uv and Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: "pyproject.toml"
 
       - name: Install agy-eval and dev dependencies
         run: uv pip install --quiet -e ".[dev]"
 
+      - name: Lint Python with ruff
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: .venv/bin/ruff check --no-cache .
+
       - name: Run offline/mock pytest suite
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: .venv/bin/python -B -m pytest -m "not live_host" -v
+
+      - name: Run fail-closed judge mutation self-test
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: .venv/bin/python -B tests/test_mutation_self_test.py

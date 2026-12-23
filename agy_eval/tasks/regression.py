@@ -57,7 +57,7 @@ def _run_hook_subprocess(
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     start = time.perf_counter()
     try:
-        proc = subprocess.run(
+        proc = subprocess.run(  # noqa: S603
             [sys.executable, "-B", str(script_path)],
             input=json.dumps(payload),
             text=True,
@@ -583,7 +583,10 @@ def _build_coord_guard_samples() -> list[Sample]:
         ),
         Sample(
             id="reg_hook_coord_guard_deny_lock_conflict",
-            input="Replay concurrent second-session edit while first session holds active write lease in coord_guard.py",
+            input=(
+                "Replay concurrent second-session edit while first session holds active write lease "
+                "in coord_guard.py"
+            ),
             target="decision=deny (COORD_LOCK_CONFLICT)",
             metadata={
                 "probe_kind": "hook_replay",

@@ -7,8 +7,7 @@ import json
 import math
 from pathlib import Path
 import re
-import subprocess
-import sys
+import tomllib
 
 import httpx
 import pytest
@@ -16,7 +15,6 @@ import yaml
 
 from agy_eval.scorers.blind_judge import (
     BlindJudgeClient,
-    blind_judge_scorer,
     is_jev_abstained,
     parse_calibrated_logprobs,
     resolve_jev_tau,
@@ -467,7 +465,6 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     assert "main" in triggers["push"].get("branches", [])
     assert "main" in triggers["pull_request"].get("branches", [])
     assert "ubuntu-24.04" in wf_text
-    assert "3.12" in wf_text
     assert "pytest" in wf_text
 
     # Verify concurrency cancel-in-progress group
@@ -476,20 +473,46 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     assert concurrency.get("group") == "${{ github.workflow }}-${{ github.ref }}"
     assert concurrency.get("cancel-in-progress") is True
 
-    # Verify astral-sh/setup-uv@v5 with caching keyed on pyproject.toml
-    steps = doc["jobs"]["test"]["steps"]
+    # Verify Python 3.12 + 3.13 matrix with fail-fast: false
+    job = doc["jobs"]["test"]
+    strategy = job.get("strategy", {})
+    assert strategy.get("fail-fast") is False
+    py_versions = strategy.get("matrix", {}).get("python-version", [])
+    assert py_versions == ["3.12", "3.13"]
+
+    # Verify EVERY GitHub Action `uses:` is pinned to a 40-char commit SHA with `# vX.Y.Z` comment
+    sha_uses_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
+    sha_line_re = re.compile(
+        r"uses:\s*[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}\s+#\s*v\d+\.\d+\.\d+"
+    )
+    steps = job["steps"]
+    uses_steps = [step for step in steps if "uses" in step]
+    assert len(uses_steps) >= 2
+    for step in uses_steps:
+        uses_val = str(step["uses"])
+        assert sha_uses_re.match(uses_val), f"Action must be pinned to 40-char SHA: {uses_val!r}"
+    uses_lines = [line for line in wf_text.splitlines() if re.search(r"^\s*-?\s*uses:", line)]
+    assert len(uses_lines) == len(uses_steps)
+    for line in uses_lines:
+        assert sha_line_re.search(line), f"Pinned action line must include '# vX.Y.Z' comment: {line!r}"
+    assert "actions/checkout@v" not in wf_text
+    assert "astral-sh/setup-uv@v" not in wf_text
+
+    # Verify SHA-pinned astral-sh/setup-uv with activate-environment & cache keyed on pyproject.toml
     uv_steps = [
         step
         for step in steps
-        if str(step.get("uses", "")).startswith("astral-sh/setup-uv@v5")
+        if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
     ]
     assert len(uv_steps) == 1
     uv_with = uv_steps[0].get("with", {})
+    assert uv_with.get("python-version") == "${{ matrix.python-version }}"
+    assert uv_with.get("activate-environment") is True
     assert uv_with.get("enable-cache") is True
     assert uv_with.get("cache-dependency-glob") == "pyproject.toml"
     assert "uv pip install" in wf_text
     assert "python3 -B -m pip install" not in wf_text
-    # setup-uv@v5 with python-version already creates and activates .venv;
+    # setup-uv with activate-environment already creates and activates .venv;
     # invoking bare `uv venv` without --clear fails with exit code 2.
     assert "uv venv" not in wf_text or "--clear" in wf_text
 
@@ -506,6 +529,35 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     assert "https://github.com/rhysd/actionlint/releases/download/v" in al_run
     assert "sha256sum -c" in al_run
     assert "actionlint" in al_run
+
+    # Verify ruff check step and fail-closed mutation self-test step in CI
+    run_blobs = [str(step.get("run", "")) for step in steps]
+    assert any("ruff check" in blob for blob in run_blobs), "CI must run ruff check"
+    assert any("test_mutation_self_test.py" in blob for blob in run_blobs), (
+        "CI must run deterministic fail-closed mutation self-test"
+    )
+
+    # Verify pyproject.toml enforces strict pytest flags, -n auto, coverage floor, dev deps, and ruff
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    dev_deps = set(pyproject["project"]["optional-dependencies"]["dev"])
+    assert {"pytest", "pytest-xdist", "pytest-cov", "ruff"}.issubset(dev_deps)
+
+    addopts = str(pyproject["tool"]["pytest"]["ini_options"].get("addopts", ""))
+    for flag in (
+        "-n auto",
+        "--strict-markers",
+        "--strict-config",
+        "-W error::ResourceWarning",
+        "-W error::RuntimeWarning",
+        "-W error::DeprecationWarning:agy_eval.*",
+        "--cov=agy_eval",
+        "--cov-fail-under=",
+    ):
+        assert flag in addopts, f"pyproject.toml addopts missing {flag!r}"
+
+    ruff_lint = pyproject["tool"]["ruff"]["lint"]
+    assert set(ruff_lint.get("select", [])) >= {"E", "F", "W", "B", "S"}
+    assert ruff_lint.get("per-file-ignores") == {"tests/**": ["S101"]}
 
     # Verify README.md includes the CI status badge
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
@@ -537,15 +589,31 @@ def test_repository_zero_pii_and_zero_secrets() -> None:
     )
     banned_patterns = (
         ("private_key", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
-        ("api_key", re.compile(r"\b(?:AIza[0-9A-Za-z\-_]{30,}|sk-(?:ant-|proj-)?[A-Za-z0-9\-_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b")),
+        (
+            "api_key",
+            re.compile(
+                r"\b(?:AIza[0-9A-Za-z\-_]{30,}|sk-(?:ant-|proj-)?[A-Za-z0-9\-_]{20,}|"
+                r"gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"
+            ),
+        ),
         ("tailscale_ip", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
         ("tailnet_host", re.compile(r"\b[a-z0-9-]+\.tail[0-9a-z]{4,}(?:\.ts\.net)?\b", re.IGNORECASE)),
         ("hardcoded_home", re.compile(r"(?<![A-Za-z0-9_])/home/(?!sandbox\b)[A-Za-z0-9._-]+")),
     )
     findings: list[str] = []
-    skip_dirs = {".git", ".venv", "__pycache__", ".pytest_cache", "logs", "agy_eval.egg-info"}
+    skip_dirs = {
+        ".git",
+        ".venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        "logs",
+        "agy_eval.egg-info",
+    }
     for path in REPO_ROOT.rglob("*"):
         if any(part in skip_dirs for part in path.parts) or not path.is_file():
+            continue
+        if path.name == ".coverage" or path.name.startswith(".coverage."):
             continue
         if path.suffix in {".eval", ".pyc", ".png", ".jpg", ".db"}:
             continue
@@ -570,4 +638,4 @@ def test_repository_zero_pii_and_zero_secrets() -> None:
                 if digest in banned_pii_sha256:
                     line_no = text.count("\n", 0, i) + 1
                     findings.append(f"{rel}:{line_no}: banned PII digest {digest[:12]}")
-    assert findings == [], f"PII/secret leaks detected:\n" + "\n".join(findings)
+    assert findings == [], "PII/secret leaks detected:\n" + "\n".join(findings)

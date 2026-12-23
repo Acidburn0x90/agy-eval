@@ -57,16 +57,16 @@ class LocalOpenAIAPI(ModelAPI):
         model_name: str,
         base_url: str | None = None,
         api_key: str | None = None,
-        api_key_vars: list[str] = [],
-        config: GenerateConfig = GenerateConfig(),
+        api_key_vars: list[str] | None = None,
+        config: GenerateConfig | None = None,
         **model_args: Any,
     ) -> None:
         super().__init__(
             model_name=model_name,
             base_url=base_url or DEFAULT_LOCAL_BASE_URL,
             api_key=api_key or "local-no-key",
-            api_key_vars=api_key_vars,
-            config=config,
+            api_key_vars=list(api_key_vars) if api_key_vars is not None else [],
+            config=config if config is not None else GenerateConfig(),
         )
         self._timeout = float(model_args.get("timeout", 60.0))
         self._enable_thinking = bool(model_args.get("enable_thinking", False))

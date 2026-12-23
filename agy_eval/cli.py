@@ -567,7 +567,7 @@ def _cmd_view(args: argparse.Namespace) -> int:
     if args.dry_run:
         print(" ".join(cmd))
         return 0
-    return subprocess.call(cmd)
+    return subprocess.call(cmd)  # noqa: S603
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -603,7 +603,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--model",
         default=None,
-        help="inspect_ai model ID (default: mockllm/model for regression, local-openai/qwen3.5-4b-drafter for capability).",
+        help=(
+            "inspect_ai model ID (default: mockllm/model for regression, "
+            "local-openai/qwen3.5-4b-drafter for capability)."
+        ),
     )
     p_run.add_argument(
         "--ablate",
@@ -619,7 +622,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-logs",
         type=int,
         default=None,
-        help=f"Maximum .eval logs to retain in --log-dir (env AGY_EVAL_MAX_LOGS, default: {DEFAULT_MAX_LOGS}, 0=unlimited).",
+        help=(
+            f"Maximum .eval logs to retain in --log-dir "
+            f"(env AGY_EVAL_MAX_LOGS, default: {DEFAULT_MAX_LOGS}, 0=unlimited)."
+        ),
     )
     p_run.add_argument(
         "--judge-mode",
@@ -641,7 +647,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--pass-threshold",
         type=float,
         default=None,
-        help=f"Calibrated blind-judge P(PASS) threshold (env AGY_EVAL_PASS_THRESHOLD, default: {DEFAULT_PASS_THRESHOLD}).",
+        help=(
+            f"Calibrated blind-judge P(PASS) threshold "
+            f"(env AGY_EVAL_PASS_THRESHOLD, default: {DEFAULT_PASS_THRESHOLD})."
+        ),
     )
     p_run.add_argument(
         "--tau",
@@ -689,7 +698,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-logs",
         type=int,
         default=None,
-        help=f"Maximum .eval logs to retain in --log-dir (env AGY_EVAL_MAX_LOGS, default: {DEFAULT_MAX_LOGS}, 0=unlimited).",
+        help=(
+            f"Maximum .eval logs to retain in --log-dir "
+            f"(env AGY_EVAL_MAX_LOGS, default: {DEFAULT_MAX_LOGS}, 0=unlimited)."
+        ),
     )
     p_reg.add_argument(
         "--fail-below",
@@ -745,7 +757,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-logs",
         type=int,
         default=None,
-        help=f"Maximum .eval logs to retain in --log-dir (env AGY_EVAL_MAX_LOGS, default: {DEFAULT_MAX_LOGS}, 0=unlimited).",
+        help=(
+            f"Maximum .eval logs to retain in --log-dir "
+            f"(env AGY_EVAL_MAX_LOGS, default: {DEFAULT_MAX_LOGS}, 0=unlimited)."
+        ),
     )
     p_sweep.add_argument(
         "--judge-mode",
@@ -767,7 +782,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--pass-threshold",
         type=float,
         default=None,
-        help=f"Calibrated blind-judge P(PASS) threshold (env AGY_EVAL_PASS_THRESHOLD, default: {DEFAULT_PASS_THRESHOLD}).",
+        help=(
+            f"Calibrated blind-judge P(PASS) threshold "
+            f"(env AGY_EVAL_PASS_THRESHOLD, default: {DEFAULT_PASS_THRESHOLD})."
+        ),
     )
     p_sweep.add_argument(
         "--tau",
