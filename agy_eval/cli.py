@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -25,7 +26,14 @@ from agy_eval.metrics import (
     rank_rule_roi_sweep,
     summarize_eval_log,
 )
-from agy_eval.scorers.blind_judge import DEFAULT_JUDGE_MODEL, DEFAULT_JUDGE_URL
+from agy_eval.scorers.blind_judge import (
+    DEFAULT_JEV_TAU,
+    DEFAULT_JUDGE_MODEL,
+    DEFAULT_JUDGE_URL,
+    DEFAULT_PASS_THRESHOLD,
+    resolve_jev_tau,
+    resolve_pass_threshold,
+)
 from agy_eval.tasks.capability import (
     CAPABILITY_RULE_KEYS,
     build_capability_samples,
@@ -36,6 +44,39 @@ from agy_eval.tasks.regression import build_regression_samples, regression_suite
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LOG_DIR = REPO_ROOT / "logs"
+DEFAULT_MAX_LOGS: int = 25
+
+
+def resolve_max_logs(explicit: int | None = None) -> int:
+    """Resolve maximum retained .eval log count (explicit > AGY_EVAL_MAX_LOGS > 25; 0 disables)."""
+    if explicit is not None:
+        val = int(explicit)
+    else:
+        raw = os.environ.get("AGY_EVAL_MAX_LOGS")
+        val = int(raw) if raw not in (None, "") else DEFAULT_MAX_LOGS
+    if val < 0:
+        raise ValueError(f"max_logs must be >= 0, got {val}")
+    return val
+
+
+def rotate_eval_logs(log_dir: Path, max_logs: int | None = None) -> list[Path]:
+    """Keep only the newest `max_logs` regular *.eval files in `log_dir`."""
+    limit = resolve_max_logs(max_logs)
+    if limit == 0 or not log_dir.is_dir():
+        return []
+    eval_files = [p for p in log_dir.glob("*.eval") if p.is_file()]
+    if len(eval_files) <= limit:
+        return []
+    eval_files.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    to_remove = eval_files[limit:]
+    removed: list[Path] = []
+    for old_path in to_remove:
+        try:
+            old_path.unlink(missing_ok=True)
+            removed.append(old_path)
+        except OSError:
+            continue
+    return removed
 
 
 def _resolve_model(suite: str, explicit_model: str | None) -> tuple[str, str]:
@@ -55,6 +96,8 @@ def _build_task_for_suite(
     judge_url: str,
     judge_model: str,
     judge_mode: str,
+    pass_threshold: float | None = None,
+    tau: float | None = None,
 ) -> tuple[Any, int]:
     """Build inspect_ai Task and return (task_obj, prompt_tokens_saved_est)."""
     if suite_name == "regression":
@@ -67,6 +110,8 @@ def _build_task_for_suite(
                 judge_url=judge_url,
                 judge_model=judge_model,
                 judge_mode=judge_mode,
+                pass_threshold=pass_threshold,
+                tau=tau,
             ),
             tokens_saved,
         )
@@ -83,6 +128,9 @@ def _run_single_suite(
     judge_model: str,
     judge_mode: str,
     quiet: bool,
+    pass_threshold: float | None = None,
+    tau: float | None = None,
+    max_logs: int | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run one inspect_ai Task and return (summary_dict, prompt_tokens_saved_est)."""
     model_str, model_resolution = _resolve_model(suite_name, explicit_model)
@@ -92,6 +140,8 @@ def _run_single_suite(
         judge_url=judge_url,
         judge_model=judge_model,
         judge_mode=judge_mode,
+        pass_threshold=pass_threshold,
+        tau=tau,
     )
 
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -106,11 +156,16 @@ def _run_single_suite(
     if not eval_logs:
         raise RuntimeError(f"inspect_ai.eval returned no logs for suite '{suite_name}'.")
 
+    rotate_eval_logs(log_dir, max_logs=max_logs)
+
     summary = summarize_eval_log(eval_logs[0], k=trials)
     summary["suite"] = suite_name
     summary["model_resolution"] = model_resolution
     summary["ablate"] = ablate or None
     summary["prompt_tokens_saved_est"] = tokens_saved
+    if suite_name == "capability":
+        summary["pass_threshold"] = resolve_pass_threshold(pass_threshold)
+        summary["tau"] = resolve_jev_tau(tau)
     return summary, tokens_saved
 
 
@@ -221,6 +276,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.trials < 1:
         print("Error: --trials must be >= 1", file=sys.stderr)
         return 2
+    try:
+        resolved_threshold = resolve_pass_threshold(getattr(args, "pass_threshold", None))
+        resolved_tau = resolve_jev_tau(getattr(args, "tau", None))
+        resolved_max_logs = resolve_max_logs(getattr(args, "max_logs", None))
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     suites = ["regression", "capability"] if args.suite == "all" else [args.suite]
     log_dir = Path(args.log_dir).expanduser().resolve()
@@ -237,6 +299,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
             judge_model=args.judge_model,
             judge_mode=args.judge_mode,
             quiet=args.json,
+            pass_threshold=resolved_threshold,
+            tau=resolved_tau,
+            max_logs=resolved_max_logs,
         )
         baseline_runs.append(summary)
 
@@ -245,6 +310,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "suite": args.suite,
         "trials": args.trials,
         "log_dir": str(log_dir),
+        "max_logs": resolved_max_logs,
         "runs": baseline_runs,
     }
 
@@ -263,6 +329,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 judge_model=args.judge_model,
                 judge_mode=args.judge_mode,
                 quiet=args.json,
+                pass_threshold=resolved_threshold,
+                tau=resolved_tau,
+                max_logs=resolved_max_logs,
             )
             ablated_runs.append(abl_summary)
             deltas.append(
@@ -297,7 +366,8 @@ def _print_human_sweep(payload: dict[str, Any]) -> None:
     base = payload["baseline"]
     print(
         f"agy-eval sweep | trials={payload['trials']} | model={base['model']} "
-        f"({payload['model_resolution']})"
+        f"({payload['model_resolution']}) | thr={payload['pass_threshold']:.2f} "
+        f"tau={payload['tau']:.2f} | elapsed={payload['elapsed_s']:.2f}s"
     )
     print(
         f"Baseline: pass_rate={base['pass_rate']:.2%} "
@@ -326,6 +396,13 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     if args.trials < 1:
         print("Error: --trials must be >= 1", file=sys.stderr)
         return 2
+    try:
+        resolved_threshold = resolve_pass_threshold(args.pass_threshold)
+        resolved_tau = resolve_jev_tau(args.tau)
+        resolved_max_logs = resolve_max_logs(args.max_logs)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     if args.rules:
         rules = [r.strip() for r in args.rules.split(",") if r.strip()]
@@ -337,6 +414,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         rules = list(CAPABILITY_RULE_KEYS)
 
     log_dir = Path(args.log_dir).expanduser().resolve()
+    t0 = time.perf_counter()
     baseline_summary, _ = _run_single_suite(
         suite_name="capability",
         trials=args.trials,
@@ -347,6 +425,9 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         judge_model=args.judge_model,
         judge_mode=args.judge_mode,
         quiet=args.json,
+        pass_threshold=resolved_threshold,
+        tau=resolved_tau,
+        max_logs=resolved_max_logs,
     )
 
     rule_ablations: list[tuple[str, int, dict[str, Any]]] = []
@@ -361,15 +442,23 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
             judge_model=args.judge_model,
             judge_mode=args.judge_mode,
             quiet=args.json,
+            pass_threshold=resolved_threshold,
+            tau=resolved_tau,
+            max_logs=resolved_max_logs,
         )
         rule_ablations.append((rule, tokens_saved, abl_summary))
 
+    elapsed_s = round(time.perf_counter() - t0, 2)
     report = rank_rule_roi_sweep(baseline=baseline_summary, rule_ablations=rule_ablations)
     payload: dict[str, Any] = {
         "version": __version__,
         "command": "sweep",
         "suite": "capability",
         "trials": args.trials,
+        "pass_threshold": resolved_threshold,
+        "tau": resolved_tau,
+        "max_logs": resolved_max_logs,
+        "elapsed_s": elapsed_s,
         "model_resolution": baseline_summary.get("model_resolution"),
         "log_dir": str(log_dir),
         **report,
@@ -504,6 +593,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument(
         "--trials",
+        "--k",
+        "-k",
+        dest="trials",
         type=int,
         default=1,
         help="Number of trials/epochs K per sample for pass@k and pass^k (default: 1).",
@@ -524,6 +616,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Directory for inspect_ai .eval logs (default: {DEFAULT_LOG_DIR}).",
     )
     p_run.add_argument(
+        "--max-logs",
+        type=int,
+        default=None,
+        help=f"Maximum .eval logs to retain in --log-dir (env AGY_EVAL_MAX_LOGS, default: {DEFAULT_MAX_LOGS}, 0=unlimited).",
+    )
+    p_run.add_argument(
         "--judge-mode",
         choices=["auto", "live", "mock"],
         default="auto",
@@ -540,6 +638,18 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Blind judge model ID (default: {DEFAULT_JUDGE_MODEL}).",
     )
     p_run.add_argument(
+        "--pass-threshold",
+        type=float,
+        default=None,
+        help=f"Calibrated blind-judge P(PASS) threshold (env AGY_EVAL_PASS_THRESHOLD, default: {DEFAULT_PASS_THRESHOLD}).",
+    )
+    p_run.add_argument(
+        "--tau",
+        type=float,
+        default=None,
+        help=f"JEV selective-abstention confidence threshold tau (env AGY_EVAL_JEV_TAU, default: {DEFAULT_JEV_TAU}).",
+    )
+    p_run.add_argument(
         "--fail-below",
         type=float,
         default=None,
@@ -552,12 +662,66 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.set_defaults(func=_cmd_run)
 
+    p_reg = sub.add_parser(
+        "regression",
+        help="Shorthand to run deterministic regression invariants with --fail-below 1.0.",
+    )
+    p_reg.add_argument(
+        "--trials",
+        "--k",
+        "-k",
+        dest="trials",
+        type=int,
+        default=1,
+        help="Number of trials/epochs K per sample (default: 1).",
+    )
+    p_reg.add_argument(
+        "--ablate",
+        default="",
+        help="Optional hook component to ablate against baseline.",
+    )
+    p_reg.add_argument(
+        "--log-dir",
+        default=str(DEFAULT_LOG_DIR),
+        help=f"Directory for inspect_ai .eval logs (default: {DEFAULT_LOG_DIR}).",
+    )
+    p_reg.add_argument(
+        "--max-logs",
+        type=int,
+        default=None,
+        help=f"Maximum .eval logs to retain in --log-dir (env AGY_EVAL_MAX_LOGS, default: {DEFAULT_MAX_LOGS}, 0=unlimited).",
+    )
+    p_reg.add_argument(
+        "--fail-below",
+        type=float,
+        default=1.0,
+        help="Minimum pass_rate gate (default: 1.0).",
+    )
+    p_reg.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit clean machine-readable JSON on stdout.",
+    )
+    p_reg.set_defaults(
+        func=_cmd_run,
+        suite="regression",
+        model=None,
+        judge_mode="auto",
+        judge_url=DEFAULT_JUDGE_URL,
+        judge_model=DEFAULT_JUDGE_MODEL,
+        pass_threshold=None,
+        tau=None,
+    )
+
     p_sweep = sub.add_parser(
         "sweep",
         help="Sweep per-rule prompt ablations and emit a ranked token ROI table.",
     )
     p_sweep.add_argument(
         "--trials",
+        "--k",
+        "-k",
+        dest="trials",
         type=int,
         default=2,
         help="Number of trials/epochs K per sample for pass@k and pass^k (default: 2).",
@@ -578,6 +742,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Directory for inspect_ai .eval logs (default: {DEFAULT_LOG_DIR}).",
     )
     p_sweep.add_argument(
+        "--max-logs",
+        type=int,
+        default=None,
+        help=f"Maximum .eval logs to retain in --log-dir (env AGY_EVAL_MAX_LOGS, default: {DEFAULT_MAX_LOGS}, 0=unlimited).",
+    )
+    p_sweep.add_argument(
         "--judge-mode",
         choices=["auto", "live", "mock"],
         default="auto",
@@ -592,6 +762,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--judge-model",
         default=DEFAULT_JUDGE_MODEL,
         help=f"Blind judge model ID (default: {DEFAULT_JUDGE_MODEL}).",
+    )
+    p_sweep.add_argument(
+        "--pass-threshold",
+        type=float,
+        default=None,
+        help=f"Calibrated blind-judge P(PASS) threshold (env AGY_EVAL_PASS_THRESHOLD, default: {DEFAULT_PASS_THRESHOLD}).",
+    )
+    p_sweep.add_argument(
+        "--tau",
+        type=float,
+        default=None,
+        help=f"JEV selective-abstention confidence threshold tau (env AGY_EVAL_JEV_TAU, default: {DEFAULT_JEV_TAU}).",
     )
     p_sweep.add_argument(
         "--json",

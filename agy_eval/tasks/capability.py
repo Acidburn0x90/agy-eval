@@ -7,9 +7,13 @@ from inspect_ai.solver import generate, system_message
 
 from agy_eval.ablation import AblationProfile
 from agy_eval.scorers.blind_judge import (
+    DEFAULT_JEV_TAU,
     DEFAULT_JUDGE_MODEL,
     DEFAULT_JUDGE_URL,
+    DEFAULT_PASS_THRESHOLD,
     blind_judge_scorer,
+    resolve_jev_tau,
+    resolve_pass_threshold,
 )
 
 BASE_CAPABILITY_SYSTEM_PROMPT = (
@@ -184,9 +188,12 @@ def capability_suite(
     judge_url: str = DEFAULT_JUDGE_URL,
     judge_model: str = DEFAULT_JUDGE_MODEL,
     judge_mode: str = "auto",
-    pass_threshold: float = 0.5,
+    pass_threshold: float | None = None,
+    tau: float | None = None,
 ) -> Task:
     """Stretch agentic/decision capability suite scored by $0 calibrated blind judge."""
+    resolved_threshold = resolve_pass_threshold(pass_threshold)
+    resolved_tau = resolve_jev_tau(tau)
     sys_prompt, tokens_saved = get_capability_system_prompt(ablate=ablate)
     return Task(
         name="agy_capability",
@@ -199,7 +206,8 @@ def capability_suite(
             judge_url=judge_url,
             judge_model=judge_model,
             judge_mode=judge_mode,
-            pass_threshold=pass_threshold,
+            pass_threshold=resolved_threshold,
+            tau=resolved_tau,
         ),
         metadata={
             "suite": "capability",
@@ -208,5 +216,7 @@ def capability_suite(
             "judge_url": judge_url,
             "judge_model": judge_model,
             "judge_mode": judge_mode,
+            "pass_threshold": resolved_threshold,
+            "tau": resolved_tau,
         },
     )

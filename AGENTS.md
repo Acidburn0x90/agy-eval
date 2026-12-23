@@ -17,15 +17,15 @@
 ## Commands
 - Run tests: `.venv/bin/pytest`
 - List suites: `agy-eval list`
-- Run regression: `agy-eval run --suite regression --trials 1 --fail-below 1.0 --json`
-- Run capability: `agy-eval run --suite capability --trials 2 --json`
+- Run regression gate: `agy-eval regression` (or `agy-eval run --suite regression --trials 1 --fail-below 1.0 --json`)
+- Run capability: `agy-eval run --suite capability --trials 2 --json` (defaults: `pass_threshold=0.77`, JEV `tau=0.70`, `--max-logs 25`)
 - Run ablation: `agy-eval run --suite regression --ablate token-budget-guard --json`
-- Run per-rule ROI sweep: `agy-eval sweep --trials 2 --json`
+- Run per-rule ROI sweep: `agy-eval sweep --k 5 --json`
 - Run judge calibration & JEV tau report: `agy-eval calibrate --json`
 - View logs: `agy-eval view`
 
 ## Invariants
 1. Keep all Python dependencies isolated inside `.venv` via `/usr/bin/uv`.
 2. Always pass `PYTHONDONTWRITEBYTECODE=1` when spawning external hook scripts so `~/Sync/antigravity/scripts/__pycache__` is never created.
-3. Blind-judge prompts MUST strip authorship, model identity, and peer-vote metadata before scoring.
-4. Keep `logs/` and `.venv/` untracked in git.
+3. Blind-judge prompts MUST strip authorship, model identity, and peer-vote metadata before scoring; defaults are calibrated `pass_threshold=0.77` (`AGY_EVAL_PASS_THRESHOLD`) and JEV selective-abstention `tau=0.70` (`AGY_EVAL_JEV_TAU`).
+4. Keep `logs/` (auto-rotated to newest `25` `.eval` files via `--max-logs` / `AGY_EVAL_MAX_LOGS`) and `.venv/` untracked in git.

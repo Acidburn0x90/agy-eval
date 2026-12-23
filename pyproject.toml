@@ -5,7 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agy-eval"
 version = "0.1.0"
-description = "Antigravity agent evaluation harness built on UK AISI inspect_ai"
+description = "Deterministic agent harness evaluation suite on UK AISI inspect_ai with blind local logprobs judging"
+license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = [
     "inspect-ai",

@@ -561,6 +561,7 @@ async def run_calibration(
         model=judge_model,
         mode=judge_mode,
         pass_threshold=0.5,
+        tau=0.5,
     )
 
     records: list[dict[str, Any]] = []

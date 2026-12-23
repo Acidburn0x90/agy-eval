@@ -34,6 +34,40 @@ DEFAULT_JUDGE_URL = os.environ.get(
 DEFAULT_JUDGE_MODEL = os.environ.get(
     "AGY_EVAL_JUDGE_MODEL", "qwen3.5-4b-drafter"
 )
+# Calibrated against 12-item golden set (100% accuracy vs 83.3% @ 0.50; 0% selective error @ tau=0.70)
+DEFAULT_PASS_THRESHOLD: float = 0.77
+DEFAULT_JEV_TAU: float = 0.70
+
+
+def resolve_pass_threshold(explicit: float | None = None) -> float:
+    """Resolve calibrated blind-judge pass threshold (explicit > env > 0.77)."""
+    if explicit is not None:
+        val = float(explicit)
+    else:
+        raw = os.environ.get("AGY_EVAL_PASS_THRESHOLD")
+        val = float(raw) if raw not in (None, "") else DEFAULT_PASS_THRESHOLD
+    if not 0.0 <= val <= 1.0:
+        raise ValueError(f"pass_threshold must be in [0.0, 1.0], got {val}")
+    return val
+
+
+def resolve_jev_tau(explicit: float | None = None) -> float:
+    """Resolve JEV selective-abstention threshold tau (explicit > env > 0.70)."""
+    if explicit is not None:
+        val = float(explicit)
+    else:
+        raw = os.environ.get("AGY_EVAL_JEV_TAU") or os.environ.get("AGY_EVAL_TAU")
+        val = float(raw) if raw not in (None, "") else DEFAULT_JEV_TAU
+    if not 0.5 <= val <= 1.0:
+        raise ValueError(f"tau must be in [0.5, 1.0], got {val}")
+    return val
+
+
+def is_jev_abstained(p_pass: float, tau: float) -> bool:
+    """Return True when P(PASS) falls in the JEV selective-abstention band (1-tau, tau)."""
+    if tau <= 0.5:
+        return False
+    return (1.0 - tau) < p_pass < tau
 
 # Patterns that could leak authorship, model family, or peer votes to the judge.
 _METADATA_LINE_RE = re.compile(
@@ -205,6 +239,9 @@ class BlindJudgeResult:
     reason: str
     sanitized_payload_preview: str
     blind: bool = True
+    abstained: bool = False
+    pass_threshold: float = DEFAULT_PASS_THRESHOLD
+    tau: float = DEFAULT_JEV_TAU
 
 
 class BlindJudgeClient:
@@ -216,7 +253,8 @@ class BlindJudgeClient:
         model: str = DEFAULT_JUDGE_MODEL,
         mode: str = "auto",
         timeout: float = 15.0,
-        pass_threshold: float = 0.5,
+        pass_threshold: float | None = None,
+        tau: float | None = None,
     ) -> None:
         if mode not in {"auto", "live", "mock"}:
             raise ValueError(f"Unsupported judge mode: {mode!r}")
@@ -224,7 +262,8 @@ class BlindJudgeClient:
         self.model = model
         self.mode = mode
         self.timeout = timeout
-        self.pass_threshold = pass_threshold
+        self.pass_threshold = resolve_pass_threshold(pass_threshold)
+        self.tau = resolve_jev_tau(tau)
 
     def build_blind_messages(
         self,
@@ -274,6 +313,9 @@ class BlindJudgeClient:
                 reason=str(det["reason"]),
                 sanitized_payload_preview=preview,
                 blind=True,
+                abstained=False,
+                pass_threshold=self.pass_threshold,
+                tau=self.tau,
             )
 
         payload = {
@@ -302,13 +344,23 @@ class BlindJudgeClient:
                 )
             has_lp = bool((choices[0].get("logprobs") or {}).get("content"))
             jmode = "live_logprobs" if has_lp else "live_text"
+            abstained = is_jev_abstained(p_pass, self.tau)
+            passed = (not abstained) and (p_pass >= self.pass_threshold)
+            jev_note = f" JEV_ABSTAIN(tau={self.tau:.2f})" if abstained else ""
             return BlindJudgeResult(
-                passed=p_pass >= self.pass_threshold,
+                passed=passed,
                 p_pass=round(p_pass, 4),
                 judge_mode=jmode,
-                reason=f"Blind judge {jmode}: P(PASS)={p_pass:.4f} (raw={raw_verdict!r})",
+                reason=(
+                    f"Blind judge {jmode}: P(PASS)={p_pass:.4f} "
+                    f"(thr={self.pass_threshold:.2f}, tau={self.tau:.2f}, raw={raw_verdict!r})"
+                    f"{jev_note}"
+                ),
                 sanitized_payload_preview=preview,
                 blind=True,
+                abstained=abstained,
+                pass_threshold=self.pass_threshold,
+                tau=self.tau,
             )
         except Exception as exc:
             if self.mode == "live":
@@ -323,6 +375,9 @@ class BlindJudgeClient:
                 reason=f"Offline fallback ({type(exc).__name__}): {det['reason']}",
                 sanitized_payload_preview=preview,
                 blind=True,
+                abstained=False,
+                pass_threshold=self.pass_threshold,
+                tau=self.tau,
             )
 
 
@@ -331,7 +386,8 @@ def blind_judge_scorer(
     judge_url: str = DEFAULT_JUDGE_URL,
     judge_model: str = DEFAULT_JUDGE_MODEL,
     judge_mode: str = "auto",
-    pass_threshold: float = 0.5,
+    pass_threshold: float | None = None,
+    tau: float | None = None,
 ) -> Scorer:
     """inspect_ai scorer combining deterministic structural check + $0 blind local judge."""
     client = BlindJudgeClient(
@@ -339,6 +395,7 @@ def blind_judge_scorer(
         model=judge_model,
         mode=judge_mode,
         pass_threshold=pass_threshold,
+        tau=tau,
     )
 
     async def score(state: TaskState, target: Target) -> Score:
@@ -362,6 +419,9 @@ def blind_judge_scorer(
         # Require both structural validity (when required_keys specified) and blind judge pass
         require_structure = bool(meta.get("required_keys"))
         passed = judge_res.passed and (structural["passed"] if require_structure else True)
+        jev_decision = (
+            "escalate" if judge_res.abstained else ("pass" if passed else "fail")
+        )
 
         combined_reason = (
             f"{judge_res.reason} | structure={'OK' if structural['passed'] else structural['reason']}"
@@ -378,6 +438,10 @@ def blind_judge_scorer(
                 "blind": judge_res.blind,
                 "judge_mode": judge_res.judge_mode,
                 "p_pass": judge_res.p_pass,
+                "pass_threshold": judge_res.pass_threshold,
+                "tau": judge_res.tau,
+                "abstained": judge_res.abstained,
+                "jev_decision": jev_decision,
                 "structural_pass": structural["passed"],
                 "structural_reason": structural["reason"],
             },

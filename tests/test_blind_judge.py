@@ -7,11 +7,18 @@ import json
 import pytest
 
 from agy_eval.scorers.blind_judge import (
+    DEFAULT_JEV_TAU,
+    DEFAULT_PASS_THRESHOLD,
     BlindJudgeClient,
+    blind_judge_scorer,
     evaluate_deterministic_rubric,
+    is_jev_abstained,
     parse_calibrated_logprobs,
+    resolve_jev_tau,
+    resolve_pass_threshold,
     sanitize_for_blind_judge,
 )
+from agy_eval.tasks.capability import capability_suite
 
 
 def test_sanitize_strips_authorship_models_and_peer_votes() -> None:
@@ -154,3 +161,133 @@ def test_offline_auto_fallback_and_strict_live_failure() -> None:
                 sample_metadata=meta,
             )
         )
+
+
+def test_calibrated_defaults_and_env_cli_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGY_EVAL_PASS_THRESHOLD", raising=False)
+    monkeypatch.delenv("AGY_EVAL_JEV_TAU", raising=False)
+    monkeypatch.delenv("AGY_EVAL_TAU", raising=False)
+
+    assert DEFAULT_PASS_THRESHOLD == pytest.approx(0.77)
+    assert DEFAULT_JEV_TAU == pytest.approx(0.70)
+    assert resolve_pass_threshold() == pytest.approx(0.77)
+    assert resolve_jev_tau() == pytest.approx(0.70)
+
+    client = BlindJudgeClient(mode="mock")
+    assert client.pass_threshold == pytest.approx(0.77)
+    assert client.tau == pytest.approx(0.70)
+
+    task_obj = capability_suite(judge_mode="mock")
+    assert task_obj.metadata["pass_threshold"] == pytest.approx(0.77)
+    assert task_obj.metadata["tau"] == pytest.approx(0.70)
+
+    # Env overrides apply dynamically without module reload
+    monkeypatch.setenv("AGY_EVAL_PASS_THRESHOLD", "0.82")
+    monkeypatch.setenv("AGY_EVAL_JEV_TAU", "0.75")
+    env_client = BlindJudgeClient(mode="mock")
+    assert env_client.pass_threshold == pytest.approx(0.82)
+    assert env_client.tau == pytest.approx(0.75)
+    env_task = capability_suite(judge_mode="mock")
+    assert env_task.metadata["pass_threshold"] == pytest.approx(0.82)
+    assert env_task.metadata["tau"] == pytest.approx(0.75)
+
+    # Explicit kwargs take precedence over env vars
+    override_task = capability_suite(judge_mode="mock", pass_threshold=0.60, tau=0.65)
+    assert override_task.metadata["pass_threshold"] == pytest.approx(0.60)
+    assert override_task.metadata["tau"] == pytest.approx(0.65)
+
+    with pytest.raises(ValueError, match="pass_threshold"):
+        resolve_pass_threshold(1.2)
+    with pytest.raises(ValueError, match="tau"):
+        resolve_jev_tau(0.4)
+
+
+def test_calibrated_threshold_and_jev_selective_abstention(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import math
+    import httpx
+
+    monkeypatch.delenv("AGY_EVAL_PASS_THRESHOLD", raising=False)
+    monkeypatch.delenv("AGY_EVAL_JEV_TAU", raising=False)
+
+    assert is_jev_abstained(0.85, 0.70) is False
+    assert is_jev_abstained(0.73, 0.70) is False
+    assert is_jev_abstained(0.58, 0.70) is True
+    assert is_jev_abstained(0.35, 0.70) is True
+    assert is_jev_abstained(0.15, 0.70) is False
+    assert is_jev_abstained(0.55, 0.50) is False
+
+    def _run_with_p(p_pass: float, pass_threshold: float | None = None, tau: float | None = None):
+        lp_pass = math.log(p_pass)
+        lp_fail = math.log(1.0 - p_pass)
+
+        class _FakeResp:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {
+                    "choices": [
+                        {
+                            "message": {"content": "PASS" if p_pass >= 0.5 else "FAIL"},
+                            "logprobs": {
+                                "content": [
+                                    {
+                                        "token": "PASS",
+                                        "logprob": lp_pass,
+                                        "top_logprobs": [
+                                            {"token": "PASS", "logprob": lp_pass},
+                                            {"token": "FAIL", "logprob": lp_fail},
+                                        ],
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                }
+
+        async def _fake_post(self, url, json=None):  # noqa: A002
+            return _FakeResp()
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+        client = BlindJudgeClient(
+            mode="live", pass_threshold=pass_threshold, tau=tau
+        )
+        return asyncio.run(
+            client.judge(
+                task_prompt="Route task",
+                candidate_output='{"depth":"D0","rationale":"typo","verification_gate":"diff"}',
+                rubric="Must be D0 JSON",
+            )
+        )
+
+    # High confidence pass (>= 0.77 and >= 0.70)
+    r_high = _run_with_p(0.85)
+    assert r_high.passed is True
+    assert r_high.abstained is False
+
+    # Confident but below calibrated pass_threshold (0.70 <= 0.73 < 0.77) -> rejected without abstention
+    r_mid_high = _run_with_p(0.73)
+    assert r_mid_high.passed is False
+    assert r_mid_high.abstained is False
+
+    # Inside JEV abstention band (0.30 < 0.58 < 0.70) -> abstained & fail-closed
+    r_ambig = _run_with_p(0.58)
+    assert r_ambig.passed is False
+    assert r_ambig.abstained is True
+    assert "JEV_ABSTAIN" in r_ambig.reason
+
+    # Even with explicit low pass_threshold=0.50, tau=0.70 still abstains fail-closed on 0.58
+    r_abstain_gate = _run_with_p(0.58, pass_threshold=0.50, tau=0.70)
+    assert r_abstain_gate.abstained is True
+    assert r_abstain_gate.passed is False
+
+    # With tau=0.50 and pass_threshold=0.50, 0.58 passes without abstention
+    r_uncalibrated = _run_with_p(0.58, pass_threshold=0.50, tau=0.50)
+    assert r_uncalibrated.abstained is False
+    assert r_uncalibrated.passed is True
+
+    # Scorer object constructs cleanly with defaults
+    scorer_fn = blind_judge_scorer(judge_mode="mock")
+    assert callable(scorer_fn)
