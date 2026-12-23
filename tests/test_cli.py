@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
+import pytest
+
 WRAPPER = Path.home() / ".local" / "bin" / "agy-eval"
+CLI_CMD = [str(WRAPPER)] if WRAPPER.is_file() else [sys.executable, "-B", "-m", "agy_eval"]
 SCRIPTS_PYCACHE = Path.home() / "Sync" / "antigravity" / "scripts" / "__pycache__"
 
 
 def test_cli_list_json() -> None:
     proc = subprocess.run(
-        [str(WRAPPER), "list", "--json"],
+        [*CLI_CMD, "list", "--json"],
         cwd="/tmp",
         text=True,
         capture_output=True,
@@ -24,10 +28,11 @@ def test_cli_list_json() -> None:
     assert "token-budget-guard" in data["ablatable"]["hooks"]
 
 
+@pytest.mark.live_host
 def test_cli_run_regression_ablation_json_and_zero_pycache(tmp_path: Path) -> None:
     proc = subprocess.run(
         [
-            str(WRAPPER),
+            *CLI_CMD,
             "run",
             "--suite",
             "regression",
@@ -66,7 +71,7 @@ def test_cli_run_regression_ablation_json_and_zero_pycache(tmp_path: Path) -> No
 
 def test_cli_view_dry_run(tmp_path: Path) -> None:
     proc = subprocess.run(
-        [str(WRAPPER), "view", "--log-dir", str(tmp_path), "--dry-run"],
+        [*CLI_CMD, "view", "--log-dir", str(tmp_path), "--dry-run"],
         cwd="/tmp",
         text=True,
         capture_output=True,

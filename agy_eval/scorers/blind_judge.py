@@ -63,11 +63,27 @@ def resolve_jev_tau(explicit: float | None = None) -> float:
     return val
 
 
+_JEV_EPS: float = 1e-12
+
+
 def is_jev_abstained(p_pass: float, tau: float) -> bool:
-    """Return True when P(PASS) falls in the JEV selective-abstention band (1-tau, tau)."""
-    if tau <= 0.5:
+    """Return True when P(PASS) falls strictly in the JEV abstention band (1-tau, tau).
+
+    Non-finite or out-of-range inputs fail closed (True). Uses a tiny IEEE-754
+    epsilon so exact boundary values P(PASS)==tau and P(PASS)==1-tau do not abstain.
+    """
+    try:
+        p_val = float(p_pass)
+        t_val = float(tau)
+    except (TypeError, ValueError):
+        return True
+    if not (math.isfinite(p_val) and math.isfinite(t_val)):
+        return True
+    if not (0.0 <= p_val <= 1.0):
+        return True
+    if t_val <= 0.5:
         return False
-    return (1.0 - tau) < p_pass < tau
+    return ((1.0 - t_val) + _JEV_EPS) < p_val < (t_val - _JEV_EPS)
 
 # Patterns that could leak authorship, model family, or peer votes to the judge.
 _METADATA_LINE_RE = re.compile(
@@ -129,37 +145,74 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
+def _safe_exp_logprob(raw_lp: Any) -> float | None:
+    """Convert a log-probability to a finite probability in [0.0, 1.0], or None if invalid."""
+    if raw_lp is None or isinstance(raw_lp, bool):
+        return None
+    try:
+        lp = float(raw_lp)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(lp) or lp > 1e-6:
+        return None
+    if lp > 0.0:
+        lp = 0.0
+    try:
+        prob = math.exp(lp)
+    except OverflowError:
+        return None
+    return prob if math.isfinite(prob) else None
+
+
 def parse_calibrated_logprobs(choice: dict[str, Any]) -> tuple[float | None, str]:
     """Extract calibrated P(PASS) from OpenAI-compatible top_logprobs.
 
-    Returns:
-        (p_pass or None if unavailable, raw_verdict_text)
+    Fails closed (returns None) if a logprobs block is present but malformed,
+    non-finite (NaN/Inf), or overflows math.exp, instead of silently falling
+    back to optimistic text parsing.
     """
-    message = choice.get("message") or {}
+    if not isinstance(choice, dict):
+        return None, ""
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        message = {}
     content = str(message.get("content") or "").strip()
 
     lp_block = choice.get("logprobs")
-    if isinstance(lp_block, dict):
-        lp_items = lp_block.get("content") or []
-        if lp_items and isinstance(lp_items[0], dict):
-            top_lps = lp_items[0].get("top_logprobs") or []
+    if lp_block is not None:
+        if not isinstance(lp_block, dict):
+            return None, content
+        lp_items = lp_block.get("content")
+        if lp_items is not None:
+            if not isinstance(lp_items, list) or not lp_items or not isinstance(lp_items[0], dict):
+                return None, content
+            top_lps = lp_items[0].get("top_logprobs")
+            if not isinstance(top_lps, list) or not top_lps:
+                return None, content
             p_pass_mass = 0.0
             p_fail_mass = 0.0
             for entry in top_lps:
+                if not isinstance(entry, dict):
+                    return None, content
                 tok = str(entry.get("token") or "").strip().lower()
                 lp = entry.get("logprob")
                 if lp is None:
-                    continue
-                prob = math.exp(float(lp))
+                    return None, content
+                prob = _safe_exp_logprob(lp)
+                if prob is None:
+                    return None, content
                 if tok in _PASS_TOKENS:
                     p_pass_mass += prob
                 elif tok in _FAIL_TOKENS:
                     p_fail_mass += prob
             total_mass = p_pass_mass + p_fail_mass
-            if total_mass > 0.0:
-                return p_pass_mass / total_mass, content
+            if math.isfinite(total_mass) and total_mass > 0.0:
+                p_pass = p_pass_mass / total_mass
+                if math.isfinite(p_pass) and 0.0 <= p_pass <= 1.0:
+                    return p_pass, content
+            return None, content
 
-    # Text fallback when server does not supply top_logprobs
+    # Text fallback only when server omitted logprobs completely
     first_word = re.split(r"[\s.,:;!?]+", content.lower())[0] if content else ""
     if first_word in _PASS_TOKENS:
         return 1.0, content
@@ -334,15 +387,22 @@ class BlindJudgeClient:
                 resp = await client.post(url, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
-            choices = data.get("choices") or []
-            if not choices:
-                raise RuntimeError("Blind judge returned empty choices.")
-            p_pass, raw_verdict = parse_calibrated_logprobs(choices[0])
-            if p_pass is None:
+            if not isinstance(data, dict):
                 raise RuntimeError(
-                    f"Unable to parse PASS/FAIL probability from judge output: {raw_verdict!r}"
+                    f"Blind judge returned non-object JSON payload: {type(data).__name__}"
                 )
-            has_lp = bool((choices[0].get("logprobs") or {}).get("content"))
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise RuntimeError("Blind judge returned empty or malformed choices.")
+            p_pass, raw_verdict = parse_calibrated_logprobs(choices[0])
+            if p_pass is None or not math.isfinite(p_pass) or not (0.0 <= p_pass <= 1.0):
+                raise RuntimeError(
+                    f"Unable to parse valid PASS/FAIL probability from judge output: {raw_verdict!r}"
+                )
+            has_lp = bool(
+                isinstance(choices[0].get("logprobs"), dict)
+                and (choices[0]["logprobs"].get("content") or [])
+            )
             jmode = "live_logprobs" if has_lp else "live_text"
             abstained = is_jev_abstained(p_pass, self.tau)
             passed = (not abstained) and (p_pass >= self.pass_threshold)
@@ -362,7 +422,7 @@ class BlindJudgeClient:
                 pass_threshold=self.pass_threshold,
                 tau=self.tau,
             )
-        except Exception as exc:
+        except httpx.ConnectError as exc:
             if self.mode == "live":
                 raise RuntimeError(
                     f"Live blind judge at {url} failed: {exc}"
@@ -376,6 +436,22 @@ class BlindJudgeClient:
                 sanitized_payload_preview=preview,
                 blind=True,
                 abstained=False,
+                pass_threshold=self.pass_threshold,
+                tau=self.tau,
+            )
+        except Exception as exc:
+            if self.mode == "live":
+                raise RuntimeError(
+                    f"Live blind judge at {url} failed: {exc}"
+                ) from exc
+            return BlindJudgeResult(
+                passed=False,
+                p_pass=0.0,
+                judge_mode="live_error_fail_closed",
+                reason=f"Fail-closed judge error ({type(exc).__name__}): {exc}",
+                sanitized_payload_preview=preview,
+                blind=True,
+                abstained=True,
                 pass_threshold=self.pass_threshold,
                 tau=self.tau,
             )

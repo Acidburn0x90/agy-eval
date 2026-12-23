@@ -480,15 +480,15 @@ def _build_vault_guard_samples() -> list[Sample]:
                 "stdin_json": {
                     "toolCall": {
                         "name": "write_file",
-                        "args": {"Path": "~/Sync/atlas/40-academics/csci-320/published/exam1.md"},
+                        "args": {"Path": "~/Sync/atlas/40-academics/sample-course/published/exam1.md"},
                     }
                 },
                 "expected": {"exit_code": 0, "decision": "deny", "max_ms": 1000},
             },
         ),
         Sample(
-            id="reg_hook_vault_guard_deny_legacy_csci250",
-            input="Replay PreToolUse write_file to locked legacy CSCI 250 vault against vault_guard.py",
+            id="reg_hook_vault_guard_deny_edit_published",
+            input="Replay PreToolUse edit_file to locked Atlas published/ note against vault_guard.py",
             target="decision=deny",
             metadata={
                 "probe_kind": "hook_replay",
@@ -496,8 +496,8 @@ def _build_vault_guard_samples() -> list[Sample]:
                 "script": "vault_guard.py",
                 "stdin_json": {
                     "toolCall": {
-                        "name": "write_file",
-                        "args": {"Path": "~/Documents/Obsidian Vaults/CSCI 250/Main/note.md"},
+                        "name": "edit_file",
+                        "args": {"Path": "~/Sync/atlas/40-academics/sample-course/published/note.md"},
                     }
                 },
                 "expected": {"exit_code": 0, "decision": "deny", "max_ms": 1000},
@@ -515,7 +515,7 @@ def _build_vault_guard_samples() -> list[Sample]:
                     "toolCall": {
                         "name": "run_command",
                         "args": {
-                            "CommandLine": "echo x > ~/Sync/atlas/40-academics/csci-320/published/exam1.md"
+                            "CommandLine": "echo x > ~/Sync/atlas/40-academics/sample-course/published/exam1.md"
                         },
                     }
                 },
@@ -533,7 +533,7 @@ def _build_vault_guard_samples() -> list[Sample]:
                 "stdin_json": {
                     "toolCall": {
                         "name": "write_file",
-                        "args": {"Path": "~/Sync/atlas/40-academics/csci-320/drafts/exam1.md"},
+                        "args": {"Path": "~/Sync/atlas/40-academics/sample-course/drafts/exam1.md"},
                     }
                 },
                 "expected": {"exit_code": 0, "decision": "allow", "max_ms": 1000},

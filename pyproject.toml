@@ -23,3 +23,6 @@ include = ["agy_eval*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "live_host: tests exercising live host hooks under ~/.gemini/config/scripts",
+]

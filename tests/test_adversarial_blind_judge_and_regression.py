@@ -1,0 +1,529 @@
+"""Ruthless adversarial tests for blind_judge.py, regression harness, Zero-PII, and $0 CI."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import httpx
+import pytest
+import yaml
+
+from agy_eval.scorers.blind_judge import (
+    BlindJudgeClient,
+    blind_judge_scorer,
+    is_jev_abstained,
+    parse_calibrated_logprobs,
+    resolve_jev_tau,
+    resolve_pass_threshold,
+)
+from agy_eval.scorers.outcome import grade_outcome_record
+from agy_eval.tasks.regression import _extract_hook_commands, _run_hook_subprocess
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+# ---------------------------------------------------------------------------
+# 1. Malformed logprobs, NaN / Inf / Overflow fail-closed invariants
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_choice",
+    [
+        # NaN logprob on PASS token must NOT fall back to text PASS=1.0
+        {
+            "message": {"content": "PASS"},
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "PASS",
+                        "logprob": float("nan"),
+                        "top_logprobs": [
+                            {"token": "PASS", "logprob": float("nan")},
+                            {"token": "FAIL", "logprob": -1.5},
+                        ],
+                    }
+                ]
+            },
+        },
+        # +Inf logprob causes inf/inf=NaN unless guarded
+        {
+            "message": {"content": "PASS"},
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "PASS",
+                        "logprob": float("inf"),
+                        "top_logprobs": [
+                            {"token": "PASS", "logprob": float("inf")},
+                            {"token": "FAIL", "logprob": float("inf")},
+                        ],
+                    }
+                ]
+            },
+        },
+        # -Inf logprob on candidate token -> non-finite corrupted logprob
+        {
+            "message": {"content": "PASS"},
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "PASS",
+                        "logprob": float("-inf"),
+                        "top_logprobs": [
+                            {"token": "PASS", "logprob": float("-inf")},
+                            {"token": "FAIL", "logprob": -0.5},
+                        ],
+                    }
+                ]
+            },
+        },
+        # Overflow logprob (+1000.0 -> math.exp OverflowError)
+        {
+            "message": {"content": "PASS"},
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "PASS",
+                        "logprob": 1000.0,
+                        "top_logprobs": [
+                            {"token": "PASS", "logprob": 1000.0},
+                            {"token": "FAIL", "logprob": -1.0},
+                        ],
+                    }
+                ]
+            },
+        },
+        # Non-numeric string logprob
+        {
+            "message": {"content": "PASS"},
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "PASS",
+                        "logprob": "not-a-float",
+                        "top_logprobs": [
+                            {"token": "PASS", "logprob": "not-a-float"},
+                            {"token": "FAIL", "logprob": -1.0},
+                        ],
+                    }
+                ]
+            },
+        },
+        # Malformed non-dict entries inside top_logprobs
+        {
+            "message": {"content": "PASS"},
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "PASS",
+                        "top_logprobs": ["garbage", None, 42],
+                    }
+                ]
+            },
+        },
+        # Non-list top_logprobs
+        {
+            "message": {"content": "PASS"},
+            "logprobs": {
+                "content": [
+                    {
+                        "token": "PASS",
+                        "top_logprobs": {"PASS": -0.1},
+                    }
+                ]
+            },
+        },
+    ],
+)
+def test_parse_calibrated_logprobs_malformed_and_non_finite_fail_closed(
+    bad_choice: dict,
+) -> None:
+    p_pass, _raw = parse_calibrated_logprobs(bad_choice)
+    assert p_pass is None, f"Corrupted logprobs must fail closed (None), got {p_pass!r}"
+
+
+def test_parse_calibrated_logprobs_rejects_non_dict_choice() -> None:
+    p_pass, raw = parse_calibrated_logprobs("not-a-dict")  # type: ignore[arg-type]
+    assert p_pass is None
+    assert raw == ""
+
+
+# ---------------------------------------------------------------------------
+# 2. Exact JEV boundary P(PASS) == tau and P(PASS) == 1 - tau + NaN/Inf
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tau", [0.60, 0.70, 0.75, 0.80, 0.90])
+def test_jev_exact_boundaries_tau_and_one_minus_tau(tau: float) -> None:
+    lo = round(1.0 - tau, 6)
+    # Exact edges are NOT inside the open interval (1 - tau, tau)
+    assert is_jev_abstained(tau, tau) is False, f"p==tau ({tau}) must NOT abstain"
+    assert is_jev_abstained(lo, tau) is False, f"p==1-tau ({lo}) for tau={tau} must NOT abstain"
+    # Strictly inside the band MUST abstain
+    assert is_jev_abstained(tau - 1e-4, tau) is True
+    assert is_jev_abstained(lo + 1e-4, tau) is True
+    # Outside the band MUST NOT abstain
+    assert is_jev_abstained(min(1.0, tau + 1e-4), tau) is False
+    assert is_jev_abstained(max(0.0, lo - 1e-4), tau) is False
+
+
+@pytest.mark.parametrize(
+    ("p_val", "tau_val"),
+    [
+        (float("nan"), 0.70),
+        (float("inf"), 0.70),
+        (float("-inf"), 0.70),
+        (0.95, float("nan")),
+        (0.95, float("inf")),
+        (-0.01, 0.70),
+        (1.01, 0.70),
+    ],
+)
+def test_jev_abstention_non_finite_or_out_of_range_fails_closed(
+    p_val: float, tau_val: float
+) -> None:
+    assert is_jev_abstained(p_val, tau_val) is True
+
+
+def test_threshold_resolvers_reject_nan_and_inf() -> None:
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="pass_threshold"):
+            resolve_pass_threshold(bad)
+        with pytest.raises(ValueError, match="tau"):
+            resolve_jev_tau(bad)
+
+
+def test_blind_judge_exact_tau_and_pass_threshold_live_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _run(p_pass: float, *, pass_threshold: float, tau: float):
+        lp_pass = math.log(p_pass)
+        lp_fail = math.log(1.0 - p_pass)
+
+        class _Resp:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {
+                    "choices": [
+                        {
+                            "message": {"content": "PASS" if p_pass >= 0.5 else "FAIL"},
+                            "logprobs": {
+                                "content": [
+                                    {
+                                        "token": "PASS",
+                                        "logprob": lp_pass,
+                                        "top_logprobs": [
+                                            {"token": "PASS", "logprob": lp_pass},
+                                            {"token": "FAIL", "logprob": lp_fail},
+                                        ],
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                }
+
+        async def _fake_post(self, url, json=None):  # noqa: A002
+            return _Resp()
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+        client = BlindJudgeClient(mode="live", pass_threshold=pass_threshold, tau=tau)
+        return asyncio.run(client.judge("Task", '{"ok": true}', "Rubric"))
+
+    # Exact p == tau == pass_threshold -> NOT abstained, PASSED
+    r_hi = _run(0.80, pass_threshold=0.80, tau=0.80)
+    assert r_hi.abstained is False
+    assert r_hi.passed is True
+
+    # Exact p == 1 - tau (0.20 for tau=0.80) -> NOT abstained, FAILED (confident reject)
+    r_lo = _run(0.20, pass_threshold=0.80, tau=0.80)
+    assert r_lo.abstained is False
+    assert r_lo.passed is False
+
+
+# ---------------------------------------------------------------------------
+# 3. HTTP 500, Timeout, and Invalid JSON Responses — Fail-Closed
+# ---------------------------------------------------------------------------
+
+
+def _make_good_candidate_meta() -> tuple[str, dict]:
+    meta = {
+        "required_keys": ["depth", "rationale"],
+        "expected_choice_field": "depth",
+        "expected_choice": "D0",
+    }
+    good = json.dumps({"depth": "D0", "rationale": "Simple typo fix"})
+    return good, meta
+
+
+@pytest.mark.parametrize("status_code", [500, 502, 503])
+def test_http_5xx_fails_closed_in_live_and_auto_modes(
+    monkeypatch: pytest.MonkeyPatch, status_code: int
+) -> None:
+    good, meta = _make_good_candidate_meta()
+
+    async def _fake_post(self, url, json=None):  # noqa: A002
+        req = httpx.Request("POST", url)
+        return httpx.Response(status_code=status_code, request=req, text="Internal Server Error")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+
+    live_client = BlindJudgeClient(mode="live")
+    with pytest.raises(RuntimeError, match="Live blind judge"):
+        asyncio.run(live_client.judge("Task", good, "Rubric", sample_metadata=meta))
+
+    auto_client = BlindJudgeClient(mode="auto")
+    res = asyncio.run(auto_client.judge("Task", good, "Rubric", sample_metadata=meta))
+    assert res.passed is False, "HTTP 5xx in auto mode must fail closed, never pass"
+    assert res.abstained is True
+    assert res.judge_mode == "live_error_fail_closed"
+
+
+def test_http_timeout_fails_closed_in_live_and_auto_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good, meta = _make_good_candidate_meta()
+
+    async def _fake_timeout(self, url, json=None):  # noqa: A002
+        raise httpx.ReadTimeout("timed out reading judge response")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_timeout)
+
+    live_client = BlindJudgeClient(mode="live")
+    with pytest.raises(RuntimeError, match="Live blind judge"):
+        asyncio.run(live_client.judge("Task", good, "Rubric", sample_metadata=meta))
+
+    auto_client = BlindJudgeClient(mode="auto")
+    res = asyncio.run(auto_client.judge("Task", good, "Rubric", sample_metadata=meta))
+    assert res.passed is False, "Timeout in auto mode must fail closed, never pass"
+    assert res.abstained is True
+    assert res.judge_mode == "live_error_fail_closed"
+
+
+@pytest.mark.parametrize(
+    "raw_body",
+    [
+        b"<html>502 Bad Gateway</html>",
+        b"{not valid json",
+        b"[]",
+        b'"just a string"',
+        b'{"choices": []}',
+        b'{"choices": ["not-a-dict"]}',
+        b'{"choices": [{"message": {"content": "MAYBE"}}]}',
+    ],
+)
+def test_invalid_json_or_schema_responses_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, raw_body: bytes
+) -> None:
+    good, meta = _make_good_candidate_meta()
+
+    async def _fake_post(self, url, json=None):  # noqa: A002
+        req = httpx.Request("POST", url)
+        return httpx.Response(
+            status_code=200,
+            request=req,
+            content=raw_body,
+            headers={"content-type": "application/json"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+
+    live_client = BlindJudgeClient(mode="live")
+    with pytest.raises(RuntimeError, match="Live blind judge"):
+        asyncio.run(live_client.judge("Task", good, "Rubric", sample_metadata=meta))
+
+    auto_client = BlindJudgeClient(mode="auto")
+    res = asyncio.run(auto_client.judge("Task", good, "Rubric", sample_metadata=meta))
+    assert res.passed is False
+    assert res.abstained is True
+    assert res.judge_mode == "live_error_fail_closed"
+
+
+# ---------------------------------------------------------------------------
+# 4. Regression Harness Adversarial & Offline Tests
+# ---------------------------------------------------------------------------
+
+
+def test_run_hook_subprocess_adversarial_failure_modes(tmp_path: Path) -> None:
+    # Missing script
+    missing = _run_hook_subprocess(tmp_path / "does_not_exist.py", {})
+    assert missing["exit_code"] == -1
+    assert "not found" in str(missing["error"]).lower()
+
+    # Timeout
+    slow = tmp_path / "slow_hook.py"
+    slow.write_text("import time; time.sleep(5)\n", encoding="utf-8")
+    timed_out = _run_hook_subprocess(slow, {}, timeout=0.15)
+    assert timed_out["exit_code"] == 124
+    assert "timed out" in str(timed_out["error"]).lower()
+
+    # Invalid JSON stdout
+    bad_json = tmp_path / "bad_json.py"
+    bad_json.write_text("print('not-json')\n", encoding="utf-8")
+    res_bad = _run_hook_subprocess(bad_json, {})
+    assert res_bad["exit_code"] == 0
+    assert "Invalid JSON" in str(res_bad["error"])
+
+    # JSON list instead of dict
+    list_json = tmp_path / "list_json.py"
+    list_json.write_text("print('[1, 2, 3]')\n", encoding="utf-8")
+    res_list = _run_hook_subprocess(list_json, {})
+    assert "Expected JSON dict" in str(res_list["error"])
+
+    # Empty stdout
+    empty_hook = tmp_path / "empty_hook.py"
+    empty_hook.write_text("pass\n", encoding="utf-8")
+    res_empty = _run_hook_subprocess(empty_hook, {})
+    assert "empty stdout" in str(res_empty["error"]).lower()
+
+    # Valid deny hook + zero __pycache__ creation
+    ok_hook = tmp_path / "deny_hook.py"
+    ok_hook.write_text(
+        'import json, sys; _ = sys.stdin.read(); print(json.dumps({"decision": "deny", "reason": "BLOCKED"}))\n',
+        encoding="utf-8",
+    )
+    res_ok = _run_hook_subprocess(ok_hook, {"tool": "edit_file"})
+    assert res_ok["exit_code"] == 0
+    assert res_ok["error"] is None
+    assert res_ok["decision"] == "deny"
+    assert res_ok["reason"] == "BLOCKED"
+    assert not (tmp_path / "__pycache__").exists()
+
+
+def test_grade_outcome_record_adversarial_edge_cases() -> None:
+    # Non-dict outcome fails closed
+    ok, errs = grade_outcome_record("broken", {"exit_code": 0})  # type: ignore[arg-type]
+    assert ok is False
+    assert errs
+
+    # Execution error always fails even if exit_code and decision match
+    ok_err, errs_err = grade_outcome_record(
+        {"exit_code": 0, "decision": "allow", "error": "Invalid JSON from hook stdout"},
+        {"exit_code": 0, "decision": "allow"},
+    )
+    assert ok_err is False
+    assert any("Execution error" in e for e in errs_err)
+
+    # Latency exceeded & missing elapsed_ms
+    ok_lat, _ = grade_outcome_record({"elapsed_ms": 501.0}, {"max_ms": 500})
+    assert ok_lat is False
+    ok_none_lat, _ = grade_outcome_record({"elapsed_ms": None}, {"max_ms": 500})
+    assert ok_none_lat is False
+
+    # forbid_overwrite violated
+    ok_ow, _ = grade_outcome_record({"overwrite": {"EndLine": 50}}, {"forbid_overwrite": True})
+    assert ok_ow is False
+
+    # required_invariants failure
+    ok_inv, inv_errs = grade_outcome_record(
+        {"invariants": {"a": True, "b": False}, "invariant_details": {"b": "drift"}},
+        {"required_invariants": ["a", "b"]},
+    )
+    assert ok_inv is False
+    assert any("b" in e and "drift" in e for e in inv_errs)
+
+
+def test_extract_hook_commands_ignores_disabled_and_malformed() -> None:
+    cfg = {
+        "disabled_hook": {"enabled": False, "PreToolUse": [{"command": "should-skip"}]},
+        "bad_entry": "not-a-dict",
+        "active_hook": {
+            "enabled": True,
+            "PreToolUse": [
+                {"command": "python3 -B guard_a.py"},
+                {"hooks": [{"command": "python3 -B guard_b.py"}, "malformed"]},
+            ],
+        },
+    }
+    extracted = _extract_hook_commands(cfg)
+    assert extracted == [
+        ("active_hook", "python3 -B guard_a.py"),
+        ("active_hook", "python3 -B guard_b.py"),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 5. $0 GitHub Actions CI Workflow & Zero-PII Repository Gate
+# ---------------------------------------------------------------------------
+
+
+def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
+    wf_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+    assert wf_path.is_file(), "Missing .github/workflows/ci.yml"
+    wf_text = wf_path.read_text(encoding="utf-8")
+    doc = yaml.safe_load(wf_text)
+    assert isinstance(doc, dict)
+    triggers = doc.get("on") if "on" in doc else doc.get(True)
+    assert isinstance(triggers, dict)
+    assert "main" in triggers["push"].get("branches", [])
+    assert "main" in triggers["pull_request"].get("branches", [])
+    assert "ubuntu-24.04" in wf_text
+    assert "3.12" in wf_text
+    assert "pytest" in wf_text
+
+
+def test_repository_zero_pii_and_zero_secrets() -> None:
+    pii_salt = b"agy-kit-pii-gate-v1:"
+    pii_bloom_mask = 0x3000008011028048
+    pii_window_lengths = (5, 7, 8, 9, 10, 11, 12, 15, 21)
+    banned_pii_sha256 = frozenset(
+        {
+            "099767fd12a291d82ba299528cf9cb8a2920eae4eba2c1f714f26a45f9a7e3c4",
+            "110e349b5c33227c185a84e13fd26a09694738df3faf097546c4b6a0cf1cc6f5",
+            "187130fb08d51d5bac8b0ea1770db2b6b7cb3703e12f06a583930fb033f09366",
+            "445e58cfb4f3538fe66a59cfcf5a11cf3d94794010a41082f88c8803b9ebe0c2",
+            "4d10c32c41c8793d172cd3be363909b5aeae2016f651671bee8d8289b42c3d8d",
+            "505bd543f2b31878e08f1c20a73e8c6acca19a8ed21e24c5d967e03d0334f746",
+            "6c3d62a1f04808c9b594ed727071185499e081ca85c470de9b4d82bd42d7e553",
+            "8989470d194d0d25c723f1835d42f5cf16af90d18bd504569684a590d4c9107c",
+            "da52636018f9169b94d6fc3c2084efe85ab3561d7dbf912af490c927ba9d3bf6",
+            "dccf9d9d692b5cfb2ff121c153ee8710b41903ec2a729110f95ea8c06519e868",
+            "e1617c37acf281e9bdb8f40f1f49c253250b2f920327ce7cdebf336638510279",
+            "f0f54dac875296cd02e57812cee99661f143a7cbc8ebdb1bf9c74f9ca9f83a68",
+        }
+    )
+    banned_patterns = (
+        ("private_key", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
+        ("api_key", re.compile(r"\b(?:AIza[0-9A-Za-z\-_]{30,}|sk-(?:ant-|proj-)?[A-Za-z0-9\-_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b")),
+        ("tailscale_ip", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
+        ("tailnet_host", re.compile(r"\b[a-z0-9-]+\.tail[0-9a-z]{4,}(?:\.ts\.net)?\b", re.IGNORECASE)),
+        ("hardcoded_home", re.compile(r"(?<![A-Za-z0-9_])/home/(?!sandbox\b)[A-Za-z0-9._-]+")),
+    )
+    findings: list[str] = []
+    skip_dirs = {".git", ".venv", "__pycache__", ".pytest_cache", "logs", "agy_eval.egg-info"}
+    for path in REPO_ROOT.rglob("*"):
+        if any(part in skip_dirs for part in path.parts) or not path.is_file():
+            continue
+        if path.suffix in {".eval", ".pyc", ".png", ".jpg", ".db"}:
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        for label, pat in banned_patterns:
+            for match in pat.finditer(text):
+                line_no = text.count("\n", 0, match.start()) + 1
+                findings.append(f"{rel}:{line_no}: {label}")
+        lower = text.lower()
+        n = len(lower)
+        min_w = pii_window_lengths[0]
+        for i in range(0, max(0, n - min_w + 1)):
+            bit = ((ord(lower[i]) * 131) + ord(lower[i + 1])) & 63
+            if not (pii_bloom_mask & (1 << bit)):
+                continue
+            for wlen in pii_window_lengths:
+                end = i + wlen
+                if end > n:
+                    break
+                digest = hashlib.sha256(pii_salt + lower[i:end].encode("utf-8")).hexdigest()
+                if digest in banned_pii_sha256:
+                    line_no = text.count("\n", 0, i) + 1
+                    findings.append(f"{rel}:{line_no}: banned PII digest {digest[:12]}")
+    assert findings == [], f"PII/secret leaks detected:\n" + "\n".join(findings)

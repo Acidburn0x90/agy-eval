@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from agy_eval.calibration import (
 )
 
 WRAPPER = Path.home() / ".local" / "bin" / "agy-eval"
+CLI_CMD = [str(WRAPPER)] if WRAPPER.is_file() else [sys.executable, "-B", "-m", "agy_eval"]
 
 
 def test_default_golden_set_is_balanced_and_well_formed() -> None:
@@ -113,7 +115,7 @@ def test_load_golden_set_from_custom_file(tmp_path: Path) -> None:
 def test_cli_calibrate_mock_and_custom_golden_json(tmp_path: Path) -> None:
     proc = subprocess.run(
         [
-            str(WRAPPER),
+            *CLI_CMD,
             "calibrate",
             "--judge-mode",
             "mock",
@@ -138,7 +140,7 @@ def test_cli_calibrate_mock_and_custom_golden_json(tmp_path: Path) -> None:
     golden_file.write_text(json.dumps(build_default_golden_set()[:4]), encoding="utf-8")
     proc2 = subprocess.run(
         [
-            str(WRAPPER),
+            *CLI_CMD,
             "calibrate",
             "--golden",
             str(golden_file),

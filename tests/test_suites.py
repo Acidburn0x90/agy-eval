@@ -14,6 +14,7 @@ from agy_eval.tasks.capability import capability_suite
 from agy_eval.tasks.regression import regression_suite
 
 
+@pytest.mark.live_host
 def test_regression_suite_executes_and_passes_all_invariants(tmp_path: Path) -> None:
     logs = inspect_eval(
         tasks=[regression_suite()],
@@ -36,6 +37,7 @@ def test_regression_suite_executes_and_passes_all_invariants(tmp_path: Path) -> 
     assert summary["pass_pow_k"] == pytest.approx(1.0)
 
 
+@pytest.mark.live_host
 def test_regression_ablation_detects_missing_token_guard(tmp_path: Path) -> None:
     base_logs = inspect_eval(
         tasks=[regression_suite(ablate="")],

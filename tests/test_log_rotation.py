@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 from agy_eval.cli import DEFAULT_MAX_LOGS, resolve_max_logs, rotate_eval_logs
 
 WRAPPER = Path.home() / ".local" / "bin" / "agy-eval"
+CLI_CMD = [str(WRAPPER)] if WRAPPER.is_file() else [sys.executable, "-B", "-m", "agy_eval"]
 
 
 def _touch_eval(directory: Path, name: str, mtime_sec: float) -> Path:
@@ -71,6 +73,7 @@ def test_rotate_eval_logs_env_explicit_zero_and_invalid(
         resolve_max_logs(-1)
 
 
+@pytest.mark.live_host
 def test_cli_regression_shorthand_and_sweep_k_max_logs_and_thresholds(tmp_path: Path) -> None:
     # Seed 4 stale logs; running regression with --max-logs 2 should keep newest 2 including new run
     base_ts = 1_700_000_000.0
@@ -79,7 +82,7 @@ def test_cli_regression_shorthand_and_sweep_k_max_logs_and_thresholds(tmp_path: 
 
     proc = subprocess.run(
         [
-            str(WRAPPER),
+            *CLI_CMD,
             "regression",
             "--log-dir",
             str(tmp_path),
@@ -104,7 +107,7 @@ def test_cli_regression_shorthand_and_sweep_k_max_logs_and_thresholds(tmp_path: 
     sweep_dir = tmp_path / "sweep"
     proc2 = subprocess.run(
         [
-            str(WRAPPER),
+            *CLI_CMD,
             "sweep",
             "--k",
             "1",

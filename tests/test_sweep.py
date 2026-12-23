@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from agy_eval.metrics import rank_rule_roi_sweep
 
 WRAPPER = Path.home() / ".local" / "bin" / "agy-eval"
+CLI_CMD = [str(WRAPPER)] if WRAPPER.is_file() else [sys.executable, "-B", "-m", "agy_eval"]
 
 
 def test_rank_rule_roi_sweep_orders_by_impact_and_identifies_prune_candidates() -> None:
@@ -68,7 +70,7 @@ def test_rank_rule_roi_sweep_orders_by_impact_and_identifies_prune_candidates() 
 def test_cli_sweep_mock_json(tmp_path: Path) -> None:
     proc = subprocess.run(
         [
-            str(WRAPPER),
+            *CLI_CMD,
             "sweep",
             "--trials",
             "1",

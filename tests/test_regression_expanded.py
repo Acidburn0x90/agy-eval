@@ -47,6 +47,7 @@ def test_outcome_scorer_supports_overwrite_end_line_and_reason_contains() -> Non
     assert any("COORD_LOCK_CONFLICT" in f for f in failures_r)
 
 
+@pytest.mark.live_host
 def test_load_token_guard_suite_samples_imports_additional_cases() -> None:
     suite_samples = load_token_guard_suite_samples()
     ids = {str(s.id) for s in suite_samples}
@@ -63,7 +64,7 @@ def test_regression_samples_include_vault_and_coord_guards() -> None:
 
     # Vault guard fixtures
     assert "reg_hook_vault_guard_deny_published" in ids
-    assert "reg_hook_vault_guard_deny_legacy_csci250" in ids
+    assert "reg_hook_vault_guard_deny_edit_published" in ids
     assert "reg_hook_vault_guard_deny_run_command_mutation" in ids
     assert "reg_hook_vault_guard_allow_drafts" in ids
 
@@ -78,6 +79,7 @@ def test_regression_samples_include_vault_and_coord_guards() -> None:
     assert "cross-session-coord" in ablatable["hooks"]
 
 
+@pytest.mark.live_host
 def test_expanded_regression_suite_passes_and_ablates_vault_and_coord(tmp_path: Path) -> None:
     base_logs = inspect_eval(
         tasks=[regression_suite()],
