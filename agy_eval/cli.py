@@ -16,10 +16,8 @@ from inspect_ai import eval as inspect_eval
 from agy_eval import __version__
 from agy_eval.ablation import HARNESS_RULE_BLOCKS, list_ablatable_components
 from agy_eval.admit import (
-    DEFAULT_ADMIT_SUITE,
-    DEFAULT_MAX_BYTES,
-    DEFAULT_MAX_TOKEN_DELTA,
-    evaluate_admission,
+    add_admit_arguments,
+    run_admit_namespace,
 )
 from agy_eval.calibration import DEFAULT_TAUS, run_calibration
 from agy_eval.local_model import (
@@ -579,66 +577,8 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     return 0
 
 
-def _print_human_admit(payload: dict[str, Any]) -> None:
-    verdict = "ADMITTED" if payload["admitted"] else "REJECTED"
-    suite_rate = (
-        f"{payload['suite_pass_rate']:.2%}"
-        if payload["suite_pass_rate"] is not None
-        else "skipped"
-    )
-    print(f"agy-eval admit | {verdict} | suite={payload['suite']} ({suite_rate})")
-    print(
-        f"  bytes: {payload['baseline_bytes']} -> {payload['candidate_bytes']} "
-        f"({payload['byte_delta']:+d}, cap={payload['max_bytes']})"
-    )
-    print(
-        f"  tokens: {payload['baseline_tokens']} -> {payload['candidate_tokens']} "
-        f"({payload['token_delta']:+d}, max_delta={payload['max_token_delta']})"
-    )
-    print(f"  elapsed: {payload['elapsed_ms']:.2f}ms")
-    if payload["invariants_passed"]:
-        print(f"  passed: {', '.join(payload['invariants_passed'])}")
-    if payload["invariants_failed"]:
-        print(f"  failed: {', '.join(payload['invariants_failed'])}")
-        for reason in payload["reasons"]:
-            print(f"    - {reason}")
-
-
 def _cmd_admit(args: argparse.Namespace) -> int:
-    candidate_path = Path(args.candidate).expanduser() if args.candidate else None
-    baseline_path = Path(args.baseline).expanduser() if args.baseline else None
-    if candidate_path is None and (baseline_path is None or not (args.rule or "").strip()):
-        print(
-            "Error: provide --candidate or both --baseline and --rule.",
-            file=sys.stderr,
-        )
-        return 2
-    for label, p in (("--candidate", candidate_path), ("--baseline", baseline_path)):
-        if p is not None and not p.is_file():
-            print(f"Error: {label} file not found: {p}", file=sys.stderr)
-            return 2
-
-    try:
-        payload = evaluate_admission(
-            candidate_path=candidate_path,
-            baseline_path=baseline_path,
-            rule=args.rule,
-            max_token_delta=args.max_token_delta,
-            max_bytes=args.max_bytes,
-            suite=args.suite,
-        )
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
-    except Exception as exc:
-        print(f"Error: admission check failed: {exc}", file=sys.stderr)
-        return 1
-
-    if args.json:
-        print(json.dumps(payload, indent=2))
-    else:
-        _print_human_admit(payload)
-    return 0 if payload["admitted"] else 2
+    return run_admit_namespace(args)
 
 
 def _cmd_view(args: argparse.Namespace) -> int:
@@ -930,44 +870,7 @@ def build_parser() -> argparse.ArgumentParser:
         "admit",
         help="Empirically gate a living-memory candidate rule or file before adoption.",
     )
-    p_admit.add_argument(
-        "--candidate",
-        default=None,
-        help="Path to candidate living-memory markdown file.",
-    )
-    p_admit.add_argument(
-        "--baseline",
-        default=None,
-        help="Path to baseline living-memory markdown file.",
-    )
-    p_admit.add_argument(
-        "--rule",
-        default=None,
-        help="Rule text to append to --baseline (or --candidate) before gating.",
-    )
-    p_admit.add_argument(
-        "--max-token-delta",
-        type=int,
-        default=DEFAULT_MAX_TOKEN_DELTA,
-        help=f"Maximum allowed token growth over baseline (default: {DEFAULT_MAX_TOKEN_DELTA}).",
-    )
-    p_admit.add_argument(
-        "--max-bytes",
-        type=int,
-        default=DEFAULT_MAX_BYTES,
-        help=f"Maximum allowed candidate byte size (default: {DEFAULT_MAX_BYTES}).",
-    )
-    p_admit.add_argument(
-        "--suite",
-        choices=["security-channels", "regression", "none"],
-        default=DEFAULT_ADMIT_SUITE,
-        help=f"Deterministic invariant suite to execute (default: {DEFAULT_ADMIT_SUITE}).",
-    )
-    p_admit.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit clean machine-readable JSON on stdout.",
-    )
+    add_admit_arguments(p_admit)
     p_admit.set_defaults(func=_cmd_admit)
 
     p_view = sub.add_parser("view", help="Launch UK AISI inspect view on eval logs.")

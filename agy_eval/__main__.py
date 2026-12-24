@@ -3,7 +3,18 @@ from __future__ import annotations
 
 import sys
 
-from agy_eval.cli import main
+
+def _main() -> int:
+    argv = sys.argv[1:]
+    if argv and argv[0] == "admit":
+        from agy_eval.admit import main_admit
+
+        return main_admit(argv[1:])
+
+    from agy_eval.cli import main
+
+    return main(argv)
+
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(_main())

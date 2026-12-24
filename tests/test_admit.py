@@ -223,3 +223,114 @@ def test_cli_admit_json_exit_codes(tmp_path: Path) -> None:
     assert cli.main(["admit"]) == 2
     assert cli.main(["admit", "--baseline", str(base)]) == 2
     assert cli.main(["admit", "--candidate", str(tmp_path / "missing.md")]) == 2
+
+
+def test_admit_in_memory_security_channels_skips_inspect_eval_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agy_eval.admit as admit_mod
+
+    # Ensure inspect_ai.eval is never invoked on the fast path.
+    import inspect_ai
+
+    def _forbid_inspect_eval(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("inspect_ai.eval must not be called by admit fast path")
+
+    monkeypatch.setattr(inspect_ai, "eval", _forbid_inspect_eval)
+
+    base = _write(tmp_path / "base.md", "# Rules\n* One.\n")
+    cand = _write(tmp_path / "cand.md", "# Rules\n* One.\n* Two.\n")
+    res = evaluate_admission(candidate_path=cand, baseline_path=base, suite="security-channels")
+    assert res["admitted"] is True
+    assert res["suite_pass_rate"] == pytest.approx(1.0)
+
+    # Behavioral equivalence: every ablation key must fail closed in-memory.
+    from agy_eval.tasks.security_channels import CHANNEL_ABLATION_KEYS
+
+    for ablate_key in CHANNEL_ABLATION_KEYS:
+        ok, rate, msg = admit_mod.run_security_channels_in_memory(ablate=ablate_key)
+        assert ok is False, f"Ablating {ablate_key} should fail closed in memory"
+        assert rate < 1.0
+        assert "failed" in msg.lower()
+
+    # Fail-closed when a case raises an unexpected exception.
+    def _boom(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise RuntimeError("injected guard crash")
+
+    monkeypatch.setattr("agy_eval.security_channels_core._run_case", _boom)
+    ok_err, rate_err, msg_err = admit_mod._run_invariant_suite("security-channels")
+    assert ok_err is False
+    assert rate_err == pytest.approx(0.0)
+    assert "failed" in msg_err.lower()
+
+    # Fail-closed when the case list is empty.
+    monkeypatch.setattr("agy_eval.security_channels_core._SECURITY_CASES", ())
+    ok_empty, rate_empty, _ = admit_mod._run_invariant_suite("security-channels")
+    assert ok_empty is False
+    assert rate_empty == pytest.approx(0.0)
+
+
+def test_admit_in_memory_regression_skips_inspect_eval_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect_ai
+    from inspect_ai.dataset import Sample
+
+    import agy_eval.admit as admit_mod
+    import agy_eval.tasks.regression as reg_mod
+
+    def _forbid_inspect_eval(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("inspect_ai.eval must not be called by admit regression fast path")
+
+    monkeypatch.setattr(inspect_ai, "eval", _forbid_inspect_eval)
+
+    fake_sample = Sample(
+        id="fake_ok",
+        input="probe",
+        target="0",
+        metadata={"probe_kind": "fake", "expected": {"exit_code": 0}},
+    )
+    monkeypatch.setattr(reg_mod, "build_regression_samples", lambda: [fake_sample])
+    monkeypatch.setattr(reg_mod, "_execute_probe", lambda **kwargs: {"exit_code": 0})
+    ok, rate, _ = admit_mod._run_invariant_suite("regression")
+    assert ok is True
+    assert rate == pytest.approx(1.0)
+
+    # Fail-closed on probe mismatch
+    monkeypatch.setattr(reg_mod, "_execute_probe", lambda **kwargs: {"exit_code": 2})
+    ok_bad, rate_bad, msg_bad = admit_mod._run_invariant_suite("regression")
+    assert ok_bad is False
+    assert rate_bad == pytest.approx(0.0)
+    assert "failed" in msg_bad.lower()
+
+    # Fail-closed on empty sample list
+    monkeypatch.setattr(reg_mod, "build_regression_samples", lambda: [])
+    ok_empty, rate_empty, _ = admit_mod._run_invariant_suite("regression")
+    assert ok_empty is False
+    assert rate_empty == pytest.approx(0.0)
+
+
+def test_admit_cold_cli_does_not_import_inspect_ai(tmp_path: Path) -> None:
+    base = _write(tmp_path / "base.md", "# Rules\n* One.\n")
+    cand = _write(tmp_path / "cand.md", "# Rules\n* One.\n* Two.\n")
+    probe = tmp_path / "probe_imports.py"
+    probe.write_text(
+        "import sys\n"
+        "from agy_eval.admit import main_admit\n"
+        "rc = main_admit(['--baseline', sys.argv[1], '--candidate', sys.argv[2], '--json'])\n"
+        "assert 'inspect_ai' not in sys.modules, 'inspect_ai was imported on admit fast path'\n"
+        "raise SystemExit(rc)\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-B", str(probe), str(base), str(cand)],
+        cwd=str(tmp_path),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["admitted"] is True
+    assert data["suite_pass_rate"] == pytest.approx(1.0)
+

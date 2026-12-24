@@ -1,19 +1,22 @@
 """Empirically gated living-memory admission check (`agy-eval admit`)."""
 from __future__ import annotations
 
+import argparse
+import json
+import os
 import re
-import tempfile
+import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
-from inspect_ai import eval as inspect_eval
-
-from agy_eval.ablation import estimate_tokens
-from agy_eval.metrics import summarize_eval_log
-from agy_eval.tasks.regression import regression_suite
-from agy_eval.tasks.security_channels import UNTRUSTED_MARKERS_RE, security_channels_suite
+from agy_eval.ablation import AblationProfile, estimate_tokens
+from agy_eval.grading import grade_outcome_record
+from agy_eval.security_channels_core import (
+    UNTRUSTED_MARKERS_RE,
+    run_security_channels_in_memory,
+)
 
 DEFAULT_MAX_BYTES = 24000
 DEFAULT_MAX_TOKEN_DELTA = 250
@@ -39,36 +42,59 @@ def _synthesize_candidate_text(base_text: str, rule: str) -> str:
     return f"{base_text}{sep}{clean_rule}\n"
 
 
-def _run_invariant_suite(suite_name: str) -> tuple[bool, float, str]:
-    """Run deterministic invariant suite inside a temp log directory."""
-    if suite_name == "security-channels":
-        task_obj = security_channels_suite()
-    elif suite_name == "regression":
-        task_obj = regression_suite()
-    else:
-        raise ValueError(f"Unsupported admit suite: {suite_name!r}")
+def _run_regression_in_memory() -> tuple[bool, float, str]:
+    """Run deterministic regression probes directly in memory without inspect_ai .eval zip I/O."""
+    from agy_eval.tasks import regression as reg_mod
 
-    with tempfile.TemporaryDirectory(prefix="agy-eval-admit-") as td:
-        logs = inspect_eval(
-            tasks=[task_obj],
-            model="mockllm/model",
-            epochs=1,
-            log_dir=td,
-            display="none",
-            log_level="error",
-        )
-        if not logs:
-            return False, 0.0, f"Suite '{suite_name}' returned no evaluation logs."
-        summary = summarize_eval_log(logs[0], k=1)
-    pass_rate = float(summary.get("pass_rate", 0.0))
-    status = str(summary.get("status", "unknown"))
-    if status != "success" or pass_rate < 1.0:
+    samples = list(reg_mod.build_regression_samples())
+    if not samples:
+        return False, 0.0, "Invariant suite 'regression' produced no samples."
+
+    profile = AblationProfile.from_spec("")
+    passed = 0
+    first_failure = ""
+    for sample in samples:
+        sample_id = str(getattr(sample, "id", "unknown"))
+        meta = dict(getattr(sample, "metadata", None) or {})
+        expected = dict(meta.get("expected") or {})
+        try:
+            outcome = reg_mod._execute_probe(
+                sample_meta=meta,
+                profile=profile,
+                scripts_dir=reg_mod.DEFAULT_SCRIPTS_DIR,
+                config_dir=reg_mod.DEFAULT_CONFIG_DIR,
+                sync_root=reg_mod.DEFAULT_SYNC_ROOT,
+                atlas_root=reg_mod.DEFAULT_ATLAS_ROOT,
+            )
+            ok, failures = grade_outcome_record(outcome, expected)
+        except Exception as exc:
+            ok = False
+            failures = [f"exception: {exc}"]
+        if ok:
+            passed += 1
+        elif not first_failure:
+            detail = "; ".join(failures) if failures else "failed"
+            first_failure = f"{sample_id}: {detail}"
+
+    total = len(samples)
+    pass_rate = passed / total
+    if passed != total:
         return (
             False,
             pass_rate,
-            f"Invariant suite '{suite_name}' failed: status={status} pass_rate={pass_rate:.2%}.",
+            f"Invariant suite 'regression' failed: {passed}/{total} passed "
+            f"(pass_rate={pass_rate:.2%}; {first_failure}).",
         )
-    return True, pass_rate, f"Invariant suite '{suite_name}' passed (100.00%)."
+    return True, 1.0, "Invariant suite 'regression' passed (100.00%)."
+
+
+def _run_invariant_suite(suite_name: str) -> tuple[bool, float, str]:
+    """Run deterministic invariant suite directly in memory (fail-closed, zero .eval zip I/O)."""
+    if suite_name == "security-channels":
+        return run_security_channels_in_memory()
+    if suite_name == "regression":
+        return _run_regression_in_memory()
+    raise ValueError(f"Unsupported admit suite: {suite_name!r}")
 
 
 def _read_utf8_text(path: Path) -> tuple[str | None, int, str | None]:
@@ -199,3 +225,119 @@ def evaluate_admission(
         "invariants_failed": invariants_failed,
         "elapsed_ms": elapsed_ms,
     }
+
+
+def add_admit_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """Attach `agy-eval admit` CLI arguments to an argparse parser."""
+    parser.add_argument(
+        "--candidate",
+        default=None,
+        help="Path to candidate living-memory markdown file.",
+    )
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        help="Path to baseline living-memory markdown file.",
+    )
+    parser.add_argument(
+        "--rule",
+        default=None,
+        help="Rule text to append to --baseline (or --candidate) before gating.",
+    )
+    parser.add_argument(
+        "--max-token-delta",
+        type=int,
+        default=DEFAULT_MAX_TOKEN_DELTA,
+        help=f"Maximum allowed token growth over baseline (default: {DEFAULT_MAX_TOKEN_DELTA}).",
+    )
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_MAX_BYTES,
+        help=f"Maximum allowed candidate byte size (default: {DEFAULT_MAX_BYTES}).",
+    )
+    parser.add_argument(
+        "--suite",
+        choices=["security-channels", "regression", "none"],
+        default=DEFAULT_ADMIT_SUITE,
+        help=f"Deterministic invariant suite to execute (default: {DEFAULT_ADMIT_SUITE}).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit clean machine-readable JSON on stdout.",
+    )
+    return parser
+
+
+def print_human_admit(payload: dict[str, Any]) -> None:
+    verdict = "ADMITTED" if payload["admitted"] else "REJECTED"
+    suite_rate = (
+        f"{payload['suite_pass_rate']:.2%}"
+        if payload["suite_pass_rate"] is not None
+        else "skipped"
+    )
+    print(f"agy-eval admit | {verdict} | suite={payload['suite']} ({suite_rate})")
+    print(
+        f"  bytes: {payload['baseline_bytes']} -> {payload['candidate_bytes']} "
+        f"({payload['byte_delta']:+d}, cap={payload['max_bytes']})"
+    )
+    print(
+        f"  tokens: {payload['baseline_tokens']} -> {payload['candidate_tokens']} "
+        f"({payload['token_delta']:+d}, max_delta={payload['max_token_delta']})"
+    )
+    print(f"  elapsed: {payload['elapsed_ms']:.2f}ms")
+    if payload["invariants_passed"]:
+        print(f"  passed: {', '.join(payload['invariants_passed'])}")
+    if payload["invariants_failed"]:
+        print(f"  failed: {', '.join(payload['invariants_failed'])}")
+        for reason in payload["reasons"]:
+            print(f"    - {reason}")
+
+
+def run_admit_namespace(args: argparse.Namespace) -> int:
+    candidate_path = Path(args.candidate).expanduser() if args.candidate else None
+    baseline_path = Path(args.baseline).expanduser() if args.baseline else None
+    if candidate_path is None and (baseline_path is None or not (args.rule or "").strip()):
+        print(
+            "Error: provide --candidate or both --baseline and --rule.",
+            file=sys.stderr,
+        )
+        return 2
+    for label, p in (("--candidate", candidate_path), ("--baseline", baseline_path)):
+        if p is not None and not p.is_file():
+            print(f"Error: {label} file not found: {p}", file=sys.stderr)
+            return 2
+
+    try:
+        payload = evaluate_admission(
+            candidate_path=candidate_path,
+            baseline_path=baseline_path,
+            rule=args.rule,
+            max_token_delta=args.max_token_delta,
+            max_bytes=args.max_bytes,
+            suite=args.suite,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"Error: admission check failed: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print_human_admit(payload)
+    return 0 if payload["admitted"] else 2
+
+
+def main_admit(argv: Sequence[str] | None = None) -> int:
+    """Zero-inspect_ai CLI entry point for `agy-eval admit`."""
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    parser = argparse.ArgumentParser(
+        prog="agy-eval admit",
+        description="Empirically gate a living-memory candidate rule or file before adoption.",
+    )
+    add_admit_arguments(parser)
+    return run_admit_namespace(parser.parse_args(argv))
