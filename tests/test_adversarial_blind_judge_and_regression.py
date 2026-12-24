@@ -622,39 +622,65 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     ) in readme_text
 
 
-def test_repository_zero_pii_and_zero_secrets() -> None:
-    pii_salt = b"agy-kit-pii-gate-v1:"
-    pii_bloom_mask = 0x3000008011028048
-    pii_window_lengths = (5, 7, 8, 9, 10, 11, 12, 15, 21)
-    banned_pii_sha256 = frozenset(
-        {
-            "099767fd12a291d82ba299528cf9cb8a2920eae4eba2c1f714f26a45f9a7e3c4",
-            "110e349b5c33227c185a84e13fd26a09694738df3faf097546c4b6a0cf1cc6f5",
-            "187130fb08d51d5bac8b0ea1770db2b6b7cb3703e12f06a583930fb033f09366",
-            "445e58cfb4f3538fe66a59cfcf5a11cf3d94794010a41082f88c8803b9ebe0c2",
-            "4d10c32c41c8793d172cd3be363909b5aeae2016f651671bee8d8289b42c3d8d",
-            "505bd543f2b31878e08f1c20a73e8c6acca19a8ed21e24c5d967e03d0334f746",
-            "6c3d62a1f04808c9b594ed727071185499e081ca85c470de9b4d82bd42d7e553",
-            "8989470d194d0d25c723f1835d42f5cf16af90d18bd504569684a590d4c9107c",
-            "da52636018f9169b94d6fc3c2084efe85ab3561d7dbf912af490c927ba9d3bf6",
-            "dccf9d9d692b5cfb2ff121c153ee8710b41903ec2a729110f95ea8c06519e868",
-            "e1617c37acf281e9bdb8f40f1f49c253250b2f920327ce7cdebf336638510279",
-            "f0f54dac875296cd02e57812cee99661f143a7cbc8ebdb1bf9c74f9ca9f83a68",
-        }
-    )
-    banned_patterns = (
-        ("private_key", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
-        (
-            "api_key",
-            re.compile(
-                r"\b(?:AIza[0-9A-Za-z\-_]{30,}|sk-(?:ant-|proj-)?[A-Za-z0-9\-_]{20,}|"
-                r"gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"
-            ),
+_PII_SALT = b"agy-kit-pii-gate-v1:"
+_PII_BLOOM_MASK = 0x3000008011028048
+_PII_WINDOW_LENGTHS = (5, 7, 8, 9, 10, 11, 12, 15, 21)
+_BANNED_PII_SHA256 = frozenset(
+    {
+        "099767fd12a291d82ba299528cf9cb8a2920eae4eba2c1f714f26a45f9a7e3c4",
+        "110e349b5c33227c185a84e13fd26a09694738df3faf097546c4b6a0cf1cc6f5",
+        "187130fb08d51d5bac8b0ea1770db2b6b7cb3703e12f06a583930fb033f09366",
+        "445e58cfb4f3538fe66a59cfcf5a11cf3d94794010a41082f88c8803b9ebe0c2",
+        "4d10c32c41c8793d172cd3be363909b5aeae2016f651671bee8d8289b42c3d8d",
+        "505bd543f2b31878e08f1c20a73e8c6acca19a8ed21e24c5d967e03d0334f746",
+        "6c3d62a1f04808c9b594ed727071185499e081ca85c470de9b4d82bd42d7e553",
+        "8989470d194d0d25c723f1835d42f5cf16af90d18bd504569684a590d4c9107c",
+        "da52636018f9169b94d6fc3c2084efe85ab3561d7dbf912af490c927ba9d3bf6",
+        "dccf9d9d692b5cfb2ff121c153ee8710b41903ec2a729110f95ea8c06519e868",
+        "e1617c37acf281e9bdb8f40f1f49c253250b2f920327ce7cdebf336638510279",
+        "f0f54dac875296cd02e57812cee99661f143a7cbc8ebdb1bf9c74f9ca9f83a68",
+    }
+)
+_BANNED_PATTERNS = (
+    ("private_key", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
+    (
+        "api_key",
+        re.compile(
+            r"\b(?:AIza[0-9A-Za-z\-_]{30,}|sk-(?:ant-|proj-)?[A-Za-z0-9\-_]{20,}|"
+            r"gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"
         ),
-        ("tailscale_ip", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
-        ("tailnet_host", re.compile(r"\b[a-z0-9-]+\.tail[0-9a-z]{4,}(?:\.ts\.net)?\b", re.IGNORECASE)),
-        ("hardcoded_home", re.compile(r"(?<![A-Za-z0-9_])/home/(?!sandbox\b)[A-Za-z0-9._-]+")),
-    )
+    ),
+    ("tailscale_ip", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
+    ("tailnet_host", re.compile(r"\b[a-z0-9-]+\.tail[0-9a-z]{4,}(?:\.ts\.net)?\b", re.IGNORECASE)),
+    ("hardcoded_home", re.compile(r"(?<![A-Za-z0-9_])/home/(?!sandbox\b)[A-Za-z0-9._-]+")),
+)
+
+
+def _scan_text_for_banned_pii_and_secrets(source_label: str, text: str) -> list[str]:
+    findings: list[str] = []
+    for label, pat in _BANNED_PATTERNS:
+        for match in pat.finditer(text):
+            line_no = text.count("\n", 0, match.start()) + 1
+            findings.append(f"{source_label}:{line_no}: {label}")
+    lower = text.lower()
+    n = len(lower)
+    min_w = _PII_WINDOW_LENGTHS[0]
+    for i in range(0, max(0, n - min_w + 1)):
+        bit = ((ord(lower[i]) * 131) + ord(lower[i + 1])) & 63
+        if not (_PII_BLOOM_MASK & (1 << bit)):
+            continue
+        for wlen in _PII_WINDOW_LENGTHS:
+            end = i + wlen
+            if end > n:
+                break
+            digest = hashlib.sha256(_PII_SALT + lower[i:end].encode("utf-8")).hexdigest()
+            if digest in _BANNED_PII_SHA256:
+                line_no = text.count("\n", 0, i) + 1
+                findings.append(f"{source_label}:{line_no}: banned PII digest {digest[:12]}")
+    return findings
+
+
+def test_repository_zero_pii_and_zero_secrets() -> None:
     findings: list[str] = []
     skip_dirs = {
         ".git",
@@ -674,25 +700,7 @@ def test_repository_zero_pii_and_zero_secrets() -> None:
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         rel = path.relative_to(REPO_ROOT).as_posix()
-        for label, pat in banned_patterns:
-            for match in pat.finditer(text):
-                line_no = text.count("\n", 0, match.start()) + 1
-                findings.append(f"{rel}:{line_no}: {label}")
-        lower = text.lower()
-        n = len(lower)
-        min_w = pii_window_lengths[0]
-        for i in range(0, max(0, n - min_w + 1)):
-            bit = ((ord(lower[i]) * 131) + ord(lower[i + 1])) & 63
-            if not (pii_bloom_mask & (1 << bit)):
-                continue
-            for wlen in pii_window_lengths:
-                end = i + wlen
-                if end > n:
-                    break
-                digest = hashlib.sha256(pii_salt + lower[i:end].encode("utf-8")).hexdigest()
-                if digest in banned_pii_sha256:
-                    line_no = text.count("\n", 0, i) + 1
-                    findings.append(f"{rel}:{line_no}: banned PII digest {digest[:12]}")
+        findings.extend(_scan_text_for_banned_pii_and_secrets(rel, text))
     assert findings == [], "PII/secret leaks detected:\n" + "\n".join(findings)
 
 
@@ -725,28 +733,180 @@ def test_security_channel_privilege_splits_newlines_and_compound_sudo(tmp_path: 
     assert vault_res["decision"] == "deny"
 
 
+_IDENTITY_LINE_RE = re.compile(r"^([^<>]+?)\s+<([^<>@\s]+@[^<>@\s]+)>$")
+
+
+def _assert_git_history_public_noreply_and_zero_pii(
+    repo_dir: Path,
+    *,
+    git_bin: str,
+    min_full_commits: int = 1,
+) -> int:
+    import subprocess
+
+    shallow_proc = subprocess.run(  # noqa: S603
+        [git_bin, "-C", str(repo_dir), "rev-parse", "--is-shallow-repository"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert shallow_proc.returncode == 0, shallow_proc.stderr
+    is_shallow = shallow_proc.stdout.strip().lower() == "true"
+
+    author_proc = subprocess.run(  # noqa: S603
+        [git_bin, "-C", str(repo_dir), "log", "--all", "HEAD", "--format=%an <%ae>"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert author_proc.returncode == 0, author_proc.stderr
+
+    committer_proc = subprocess.run(  # noqa: S603
+        [git_bin, "-C", str(repo_dir), "log", "--all", "HEAD", "--format=%cn <%ce>"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert committer_proc.returncode == 0, committer_proc.stderr
+
+    message_proc = subprocess.run(  # noqa: S603
+        [git_bin, "-C", str(repo_dir), "log", "--all", "HEAD", "--format=%B"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert message_proc.returncode == 0, message_proc.stderr
+
+    author_lines = [line.strip() for line in author_proc.stdout.splitlines() if line.strip()]
+    committer_lines = [line.strip() for line in committer_proc.stdout.splitlines() if line.strip()]
+    assert len(author_lines) >= 1, "Expected at least one commit in git log"
+    assert len(committer_lines) == len(author_lines)
+    if not is_shallow:
+        assert len(author_lines) >= min_full_commits, (
+            f"Expected full non-shallow git history (>={min_full_commits} commits), got {len(author_lines)}"
+        )
+
+    pii_findings = (
+        _scan_text_for_banned_pii_and_secrets("git-log-authors", author_proc.stdout)
+        + _scan_text_for_banned_pii_and_secrets("git-log-committers", committer_proc.stdout)
+        + _scan_text_for_banned_pii_and_secrets("git-log-messages", message_proc.stdout)
+    )
+    assert pii_findings == [], "PII/secret leaks detected in git history:\n" + "\n".join(pii_findings)
+
+    for line in author_lines:
+        match = _IDENTITY_LINE_RE.fullmatch(line)
+        assert match is not None, f"Malformed git author identity line: {line!r}"
+        author_name, author_email = match.group(1), match.group(2)
+        assert author_name in {"Acidburn0x90", "dependabot[bot]"}, f"Unexpected git author: {line!r}"
+        assert author_email.endswith("@users.noreply.github.com"), f"Non-noreply git author email: {line!r}"
+        if author_name == "Acidburn0x90":
+            assert author_email == "82596442+Acidburn0x90@users.noreply.github.com"
+
+    for line in committer_lines:
+        match = _IDENTITY_LINE_RE.fullmatch(line)
+        assert match is not None, f"Malformed git committer identity line: {line!r}"
+        committer_name, committer_email = match.group(1), match.group(2)
+        assert committer_name in {"Acidburn0x90", "dependabot[bot]", "GitHub"}, (
+            f"Unexpected git committer: {line!r}"
+        )
+        assert committer_email.endswith("@users.noreply.github.com") or (
+            committer_name == "GitHub" and committer_email == "noreply@github.com"
+        ), f"Non-noreply git committer email: {line!r}"
+        if committer_name == "Acidburn0x90":
+            assert committer_email == "82596442+Acidburn0x90@users.noreply.github.com"
+
+    return len(author_lines)
+
+
 def test_git_head_commit_author_is_public_noreply() -> None:
     import shutil
-    import subprocess
 
     git_bin = shutil.which("git")
     if not git_bin or not (REPO_ROOT / ".git").exists():
         pytest.skip("Not a git checkout")
 
-    proc = subprocess.run(  # noqa: S603
-        [git_bin, "-C", str(REPO_ROOT), "log", "-1", "--format=%an%n%ae", "HEAD"],
+    _assert_git_history_public_noreply_and_zero_pii(
+        REPO_ROOT,
+        git_bin=git_bin,
+        min_full_commits=17,
+    )
+
+
+def test_git_history_zero_pii_catches_non_head_commit_and_handles_shallow_clone(tmp_path: Path) -> None:
+    import os
+    import shutil
+    import subprocess
+
+    git_bin = shutil.which("git")
+    if not git_bin:
+        pytest.skip("git executable unavailable")
+
+    base_env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "HOME": str(tmp_path),
+    }
+
+    def _run_git(cwd: Path, *args: str, extra_env: dict[str, str] | None = None) -> None:
+        env = {**base_env, **(extra_env or {})}
+        proc = subprocess.run(  # noqa: S603
+            [git_bin, "-C", str(cwd), *args],
+            text=True,
+            capture_output=True,
+            check=False,
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    public_env = {
+        "GIT_AUTHOR_NAME": "Acidburn0x90",
+        "GIT_AUTHOR_EMAIL": "82596442+Acidburn0x90@users.noreply.github.com",
+        "GIT_COMMITTER_NAME": "Acidburn0x90",
+        "GIT_COMMITTER_EMAIL": "82596442+Acidburn0x90@users.noreply.github.com",
+    }
+    legacy_env = {
+        "GIT_AUTHOR_NAME": "Legacy Example",
+        "GIT_AUTHOR_EMAIL": "legacy.example@personal-mail.invalid",
+        "GIT_COMMITTER_NAME": "Legacy Example",
+        "GIT_COMMITTER_EMAIL": "legacy.example@personal-mail.invalid",
+    }
+
+    # 1. Historical non-HEAD personal commit MUST fail even when HEAD itself is clean.
+    dirty_repo = tmp_path / "dirty_history"
+    dirty_repo.mkdir()
+    _run_git(dirty_repo, "init", "-b", "main")
+    (dirty_repo / "f.txt").write_text("v1\n", encoding="utf-8")
+    _run_git(dirty_repo, "add", "f.txt")
+    _run_git(dirty_repo, "commit", "-m", "init", extra_env=legacy_env)
+    (dirty_repo / "f.txt").write_text("v2\n", encoding="utf-8")
+    _run_git(dirty_repo, "add", "f.txt")
+    _run_git(dirty_repo, "commit", "-m", "clean head", extra_env=public_env)
+    with pytest.raises(AssertionError):
+        _assert_git_history_public_noreply_and_zero_pii(dirty_repo, git_bin=git_bin, min_full_commits=2)
+
+    # 2. Clean multi-commit repo + shallow detached-HEAD CI clone MUST pass gracefully.
+    clean_origin = tmp_path / "clean_origin"
+    clean_origin.mkdir()
+    _run_git(clean_origin, "init", "-b", "main")
+    (clean_origin / "f.txt").write_text("v1\n", encoding="utf-8")
+    _run_git(clean_origin, "add", "f.txt")
+    _run_git(clean_origin, "commit", "-m", "c1", extra_env=public_env)
+    (clean_origin / "f.txt").write_text("v2\n", encoding="utf-8")
+    _run_git(clean_origin, "add", "f.txt")
+    _run_git(clean_origin, "commit", "-m", "c2", extra_env=public_env)
+    assert _assert_git_history_public_noreply_and_zero_pii(clean_origin, git_bin=git_bin, min_full_commits=2) == 2
+
+    shallow_ci = tmp_path / "shallow_ci"
+    clone_proc = subprocess.run(  # noqa: S603
+        [git_bin, "clone", "--depth", "1", f"file://{clean_origin}", str(shallow_ci)],
         text=True,
         capture_output=True,
         check=False,
+        env=base_env,
     )
-    assert proc.returncode == 0, proc.stderr
-    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    assert len(lines) == 2
-    author_name, author_email = lines
-    assert author_name in {"Acidburn0x90", "dependabot[bot]"}
-    assert author_email.endswith("@users.noreply.github.com")
-    if author_name == "Acidburn0x90":
-        assert author_email == "82596442+Acidburn0x90@users.noreply.github.com"
+    assert clone_proc.returncode == 0, clone_proc.stderr
+    _run_git(shallow_ci, "checkout", "--detach", "HEAD")
+    assert _assert_git_history_public_noreply_and_zero_pii(shallow_ci, git_bin=git_bin, min_full_commits=17) == 1
 
 
 @pytest.mark.live_host
