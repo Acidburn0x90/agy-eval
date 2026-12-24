@@ -72,13 +72,15 @@ def rotate_eval_logs(log_dir: Path, max_logs: int | None = None) -> list[Path]:
     limit = resolve_max_logs(max_logs)
     if limit == 0 or not log_dir.is_dir():
         return []
-    eval_files = [p for p in log_dir.glob("*.eval") if p.is_file()]
+    eval_files = [p for p in log_dir.glob("*.eval") if not p.is_symlink() and p.is_file()]
     if len(eval_files) <= limit:
         return []
     eval_files.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
     to_remove = eval_files[limit:]
     removed: list[Path] = []
     for old_path in to_remove:
+        if old_path.is_symlink():
+            continue
         try:
             old_path.unlink(missing_ok=True)
             removed.append(old_path)

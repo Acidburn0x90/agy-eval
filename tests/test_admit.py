@@ -532,3 +532,136 @@ def test_r2a11_run_invariant_suite_loads_candidate_path_when_candidate_text_is_n
     assert "prompt-injection" in msg
 
 
+def test_p2_1_read_utf8_text_o_nofollow_bounded_read_and_plus_bullets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from agy_eval import admit as admit_mod
+
+    # 1. Symlink candidate and baseline MUST be rejected via O_NOFOLLOW
+    real_file = _write(tmp_path / "real.md", "# Directives\n* Clean rule.\n")
+    sym_cand = tmp_path / "sym_cand.md"
+    sym_cand.symlink_to(real_file)
+
+    text, _sz, err = admit_mod._read_utf8_text(sym_cand)
+    assert text is None
+    assert err is not None
+
+    res_sym = evaluate_admission(candidate_path=sym_cand, suite="none")
+    assert res_sym["admitted"] is False
+    assert "utf8_non_empty" in res_sym["invariants_failed"]
+
+    with pytest.raises(ValueError):
+        evaluate_admission(
+            baseline_path=sym_cand,
+            rule="* Appended rule.",
+            suite="none",
+        )
+
+    # 2. Bounded os.read(fd, max_cap + 1) must not read unbounded megabytes into RAM
+    huge_file = tmp_path / "huge.md"
+    huge_file.write_bytes(b"a" * 65536)
+    real_os_read = os.read
+    read_lengths: list[int] = []
+
+    def _spy_os_read(fd: int, n: int) -> bytes:
+        read_lengths.append(n)
+        return real_os_read(fd, n)
+
+    monkeypatch.setattr(os, "read", _spy_os_read)
+    _txt, bounded_sz, _berr = admit_mod._read_utf8_text(huge_file, max_cap=128)
+    assert read_lengths, "Expected _read_utf8_text to read via bounded os.read(fd, max_cap + 1)"
+    assert sum(read_lengths) <= 129
+    assert bounded_sz == 129
+
+    # 3. '+' markdown bullets must be normalized alongside '-' and '*'
+    base = _write(tmp_path / "base_plus.md", "* Keep diffs minimal.\n")
+    cand_plus = _write(tmp_path / "cand_plus.md", "* Keep diffs minimal.\n+  keep diffs   minimal.\n")
+    dup_res = evaluate_admission(candidate_path=cand_plus, baseline_path=base, suite="none")
+    assert dup_res["admitted"] is False
+    assert "no_duplicate_bullets" in dup_res["invariants_failed"]
+
+
+def test_p2_2_rotate_eval_logs_skips_symlinks_and_fixture_cache_enforces_0700(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from agy_eval import regression_core as reg_core
+    from agy_eval.ablation import AblationProfile
+    from agy_eval.cli import rotate_eval_logs
+
+    # 1. rotate_eval_logs must never unlink symlinks in log_dir
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    outside_target = _write(tmp_path / "precious.eval", "do not touch")
+    old_symlink = log_dir / "00_symlink.eval"
+    old_symlink.symlink_to(outside_target)
+    new_symlink = log_dir / "99_symlink.eval"
+    new_symlink.symlink_to(outside_target)
+
+    base_ts = 1_700_000_000.0
+    os.utime(outside_target, (base_ts - 100, base_ts - 100))
+    if os.utime in os.supports_follow_symlinks:
+        os.utime(old_symlink, (base_ts - 100, base_ts - 100), follow_symlinks=False)
+    for idx in range(3):
+        p = _write(log_dir / f"reg_{idx:02d}.eval", "regular log")
+        os.utime(p, (base_ts + (idx + 1) * 10, base_ts + (idx + 1) * 10))
+
+    removed = rotate_eval_logs(log_dir, max_logs=2)
+    assert old_symlink.is_symlink(), "rotate_eval_logs unlinked an old symlink!"
+    assert new_symlink.is_symlink(), "rotate_eval_logs unlinked a new symlink!"
+    assert outside_target.is_file()
+    assert [p.name for p in removed] == ["reg_00.eval"]
+
+    # 2. ~/.cache/agy-eval-fixtures rejects symlinks and enforces 0o700 permissions
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    _write(
+        scripts_dir / "coord_guard.py",
+        'import json\nprint(json.dumps({"decision": "allow", "reason": "ok"}))\n',
+    )
+    probe_meta = {
+        "probe_kind": "hook_replay",
+        "component": "cross-session-coord",
+        "script": "coord_guard.py",
+        "use_coord_db": True,
+        "stdin_json": {"toolCall": {"name": "edit_file", "args": {"Path": "x.py"}}},
+    }
+
+    real_target_dir = tmp_path / "hijack_dir"
+    real_target_dir.mkdir(mode=0o755)
+    sym_cache = tmp_path / "sym_fixture_cache"
+    sym_cache.symlink_to(real_target_dir)
+    monkeypatch.setattr(reg_core, "DEFAULT_NON_TMP_FIXTURE_BASE", sym_cache)
+
+    with pytest.raises((RuntimeError, OSError), match="symlink"):
+        reg_core._execute_probe(
+            sample_meta=probe_meta,
+            profile=AblationProfile.from_spec(""),
+            scripts_dir=scripts_dir,
+            config_dir=tmp_path,
+            sync_root=tmp_path,
+            atlas_root=tmp_path,
+        )
+
+    # Pre-existing permissive 0o755 directory must be tightened to 0o700
+    loose_cache = tmp_path / "loose_fixture_cache"
+    loose_cache.mkdir(mode=0o755)
+    os.chmod(loose_cache, 0o755)  # noqa: S103
+    monkeypatch.setattr(reg_core, "DEFAULT_NON_TMP_FIXTURE_BASE", loose_cache)
+
+    out = reg_core._execute_probe(
+        sample_meta=probe_meta,
+        profile=AblationProfile.from_spec(""),
+        scripts_dir=scripts_dir,
+        config_dir=tmp_path,
+        sync_root=tmp_path,
+        atlas_root=tmp_path,
+    )
+    assert out["decision"] == "allow"
+    assert (loose_cache.stat().st_mode & 0o777) == 0o700
+
+
+

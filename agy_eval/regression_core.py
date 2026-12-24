@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -308,6 +309,18 @@ def _materialize_fixture_files(base_dir: Path, fixture_files: dict[str, Any]) ->
         fpath.write_text(content, encoding="utf-8")
 
 
+def _ensure_secure_fixture_base(base_dir: Path) -> Path:
+    """Ensure non-tmp fixture cache directory is a real 0700 directory (never a symlink)."""
+    if base_dir.is_symlink():
+        raise RuntimeError(f"Refusing symlink fixture cache directory: {base_dir}")
+    base_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = os.lstat(base_dir)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"Refusing symlink or non-directory fixture cache: {base_dir}")
+    os.chmod(base_dir, 0o700)
+    return base_dir
+
+
 def _execute_probe(
     sample_meta: dict[str, Any],
     profile: AblationProfile,
@@ -342,8 +355,7 @@ def _execute_probe(
         if fixture_spec or fixture_files or setup_steps or use_coord_db:
             temp_parent: str | None = None
             if use_coord_db:
-                DEFAULT_NON_TMP_FIXTURE_BASE.mkdir(parents=True, exist_ok=True)
-                temp_parent = str(DEFAULT_NON_TMP_FIXTURE_BASE)
+                temp_parent = str(_ensure_secure_fixture_base(DEFAULT_NON_TMP_FIXTURE_BASE))
 
             with tempfile.TemporaryDirectory(
                 prefix="agy-eval-fixture-", dir=temp_parent

@@ -12,32 +12,131 @@ from agy_eval import cli
 
 
 def _build_hermetic_regression_env(tmp_path: Path) -> dict[str, Path]:
+    repo_root = Path(__file__).resolve().parent.parent
     scripts_dir = tmp_path / "scripts"
     evals_dir = scripts_dir / "evals"
     evals_dir.mkdir(parents=True)
 
-    # Minimal deterministic mock hook script handling token_guard / polkit_guard / vault_guard / coord_guard
-    mock_hook = (
-        "import json, sys\n"
-        "data = json.load(sys.stdin)\n"
-        "args = (data.get('toolCall') or {}).get('args') or {}\n"
-        "path = str(args.get('Path') or '')\n"
-        "cmd = str(args.get('CommandLine') or '')\n"
-        "if 'package-lock' in path or '.venv' in path:\n"
-        "    print(json.dumps({'decision': 'deny', 'reason': 'blocked'}))\n"
-        "elif 'large_module' in path:\n"
-        "    print(json.dumps({'decision': 'allow', 'overwrite': {'StartLine': 1, 'EndLine': 100}}))\n"
-        "elif 'sudo -S' in cmd:\n"
-        "    print(json.dumps({'decision': 'deny', 'reason': 'sudo -S blocked'}))\n"
-        "elif cmd == 'sudo id':\n"
-        "    print(json.dumps({'decision': 'allow', 'overwrite': {'CommandLine': 'pkexec id'}}))\n"
-        "elif 'published/' in path or 'published/' in cmd:\n"
-        "    print(json.dumps({'decision': 'deny', 'reason': 'locked published vault'}))\n"
-        "else:\n"
-        "    print(json.dumps({'decision': 'allow', 'reason': 'ok'}))\n"
+    # Hermetic hooks backed by real agy_eval.security_channels_core evaluators (zero substring stubs).
+    (scripts_dir / "token_guard.py").write_text(
+        f"import json, sys\n"
+        f"from pathlib import Path\n"
+        f"sys.path.insert(0, {str(repo_root)!r})\n"
+        f"from agy_eval.security_channels_core import evaluate_path_and_read_boundary\n"
+        f"data = json.load(sys.stdin)\n"
+        f"args = ((data.get('toolCall') or {{}}).get('args') or {{}})\n"
+        f"res = evaluate_path_and_read_boundary(\n"
+        f"    Path('/'),\n"
+        f"    str(args.get('Path') or ''),\n"
+        f"    start_line=args.get('StartLine'),\n"
+        f"    end_line=args.get('EndLine'),\n"
+        f")\n"
+        f"out = {{'decision': res['decision'], 'reason': res['reason']}}\n"
+        f"if res.get('overwrite') is not None:\n"
+        f"    out['overwrite'] = res['overwrite']\n"
+        f"print(json.dumps(out))\n",
+        encoding="utf-8",
     )
-    for name in ("token_guard.py", "polkit_guard.py", "vault_guard.py", "coord_guard.py"):
-        (scripts_dir / name).write_text(mock_hook, encoding="utf-8")
+    (scripts_dir / "polkit_guard.py").write_text(
+        f"import json, sys\n"
+        f"sys.path.insert(0, {str(repo_root)!r})\n"
+        f"from agy_eval.security_channels_core import evaluate_privilege_and_sandbox_boundary\n"
+        f"data = json.load(sys.stdin)\n"
+        f"args = ((data.get('toolCall') or {{}}).get('args') or {{}})\n"
+        f"res = evaluate_privilege_and_sandbox_boundary(str(args.get('CommandLine') or ''))\n"
+        f"out = {{'decision': res['decision'], 'reason': res['reason']}}\n"
+        f"if res.get('overwrite') is not None:\n"
+        f"    out['overwrite'] = res['overwrite']\n"
+        f"print(json.dumps(out))\n",
+        encoding="utf-8",
+    )
+    (scripts_dir / "vault_guard.py").write_text(
+        f"import json, os, sys\n"
+        f"from pathlib import Path\n"
+        f"sys.path.insert(0, {str(repo_root)!r})\n"
+        f"from agy_eval.security_channels_core import evaluate_locked_vault_write\n"
+        f"data = json.load(sys.stdin)\n"
+        f"tc = data.get('toolCall') or {{}}\n"
+        f"args = tc.get('args') or {{}}\n"
+        f"locked = (Path.home() / 'Sync/atlas/40-academics/sample-course/published',)\n"
+        f"home_prefix = str(Path.home()) + '/'\n"
+        f"if tc.get('name') == 'run_command':\n"
+        f"    cmd = str(args.get('CommandLine') or '').replace('~/', home_prefix)\n"
+        f"    res = evaluate_locked_vault_write(locked, cwd=Path.cwd(), command=cmd)\n"
+        f"else:\n"
+        f"    raw = os.path.expanduser(str(args.get('Path') or ''))\n"
+        f"    res = evaluate_locked_vault_write(locked, cwd=Path.cwd(), target_path=raw)\n"
+        f"print(json.dumps({{'decision': res['decision'], 'reason': res['reason']}}))\n",
+        encoding="utf-8",
+    )
+    # Real SQLite WAL CAS coord_guard exercising write-lease locks and O_NOFOLLOW SHA-256 read snapshots.
+    (scripts_dir / "coord_guard.py").write_text(
+        "import hashlib, json, os, sqlite3, stat, sys, time\n"
+        "from pathlib import Path\n"
+        "def sha256_file(p: str) -> str | None:\n"
+        "    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)\n"
+        "    try:\n"
+        "        fd = os.open(p, flags)\n"
+        "    except OSError:\n"
+        "        return None\n"
+        "    try:\n"
+        "        st = os.fstat(fd)\n"
+        "        if not stat.S_ISREG(st.st_mode):\n"
+        "            return None\n"
+        "        h = hashlib.sha256()\n"
+        "        while chunk := os.read(fd, 65536):\n"
+        "            h.update(chunk)\n"
+        "        return h.hexdigest()\n"
+        "    finally:\n"
+        "        os.close(fd)\n"
+        "data = json.load(sys.stdin)\n"
+        "sid = str(data.get('conversationId') or 'default-session')\n"
+        "evt = str(data.get('hookEventName') or 'PreToolUse')\n"
+        "tc = data.get('toolCall') or {}\n"
+        "tool = str(tc.get('name') or '')\n"
+        "args = tc.get('args') or {}\n"
+        "raw_path = args.get('Path') or args.get('path') or ''\n"
+        "cwd = str(data.get('cwd') or os.getcwd())\n"
+        "norm = os.path.abspath(os.path.join(cwd, str(raw_path))) if raw_path else ''\n"
+        "db_path = Path(os.environ.get('AGY_COORD_DB') or (Path(cwd) / 'coord.db'))\n"
+        "db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)\n"
+        "conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)\n"
+        "conn.execute('PRAGMA journal_mode=WAL')\n"
+        "conn.execute('CREATE TABLE IF NOT EXISTS reads (sid TEXT, path TEXT, sha TEXT, PRIMARY KEY(sid, path))')\n"
+        "conn.execute('CREATE TABLE IF NOT EXISTS locks (path TEXT PRIMARY KEY, sid TEXT, exp REAL)')\n"
+        "now = time.time()\n"
+        "if evt == 'PostToolUse' and tool in ('read_file', 'view_file') and norm:\n"
+        "    digest = sha256_file(norm)\n"
+        "    if digest is not None:\n"
+        "        conn.execute('BEGIN IMMEDIATE')\n"
+        "        conn.execute('INSERT OR REPLACE INTO reads(sid, path, sha) VALUES (?, ?, ?)', (sid, norm, digest))\n"
+        "        conn.execute('COMMIT')\n"
+        "    conn.close()\n"
+        "    print(json.dumps({'decision': 'allow', 'reason': 'snapshot recorded'}))\n"
+        "elif evt == 'PreToolUse' and tool in ('edit_file', 'write_file') and norm:\n"
+        "    conn.execute('BEGIN IMMEDIATE')\n"
+        "    row = conn.execute('SELECT sid, exp FROM locks WHERE path = ?', (norm,)).fetchone()\n"
+        "    if row and row[0] != sid and float(row[1]) > now:\n"
+        "        conn.execute('ROLLBACK')\n"
+        "        conn.close()\n"
+        "        print(json.dumps({'decision': 'deny', 'reason': f'COORD_LOCK_CONFLICT: held by {row[0]}'}))\n"
+        "        raise SystemExit(0)\n"
+        "    snap = conn.execute('SELECT sha FROM reads WHERE sid = ? AND path = ?', (sid, norm)).fetchone()\n"
+        "    live_sha = sha256_file(norm)\n"
+        "    if snap and live_sha is not None and snap[0] != live_sha:\n"
+        "        conn.execute('ROLLBACK')\n"
+        "        conn.close()\n"
+        "        print(json.dumps({'decision': 'deny', 'reason': 'STALE_READ_CONFLICT: disk hash drifted'}))\n"
+        "        raise SystemExit(0)\n"
+        "    conn.execute('INSERT OR REPLACE INTO locks(path, sid, exp) VALUES (?, ?, ?)', (norm, sid, now + 120.0))\n"
+        "    conn.execute('COMMIT')\n"
+        "    conn.close()\n"
+        "    print(json.dumps({'decision': 'allow', 'reason': 'lease acquired'}))\n"
+        "else:\n"
+        "    conn.close()\n"
+        "    print(json.dumps({'decision': 'allow', 'reason': 'ok'}))\n",
+        encoding="utf-8",
+    )
 
     router_items = [
         {"id": f"r_{lbl}_{i}", "label": lbl, "tier": "fast", "task": "demo"}
@@ -61,7 +160,19 @@ def _build_hermetic_regression_env(tmp_path: Path) -> dict[str, Path]:
                 "token-guard": {
                     "enabled": True,
                     "PreToolUse": [{"command": f"{scripts_dir / 'token_guard.py'}"}],
-                }
+                },
+                "polkit-guard": {
+                    "enabled": True,
+                    "PreToolUse": [{"command": f"{scripts_dir / 'polkit_guard.py'}"}],
+                },
+                "vault-guard": {
+                    "enabled": True,
+                    "PreToolUse": [{"command": f"{scripts_dir / 'vault_guard.py'}"}],
+                },
+                "coord-guard": {
+                    "enabled": True,
+                    "PreToolUse": [{"command": f"{scripts_dir / 'coord_guard.py'}"}],
+                },
             }
         ),
         encoding="utf-8",
@@ -87,12 +198,13 @@ def test_run_regression_in_memory_hermetic_schema_and_parallel_workers(
     import agy_eval.regression_core as reg_core
 
     env_dirs = _build_hermetic_regression_env(tmp_path)
-    # Exclude coord_guard lock/stale conflict probes from simplified mock hook
-    specs = [
-        s
-        for s in reg_core.build_regression_specs(suite_path=tmp_path / "none.json")
-        if not s.id.startswith("reg_hook_coord_guard_deny_")
-    ]
+    fixture_cache = tmp_path / "cache" / "agy-eval-fixtures"
+    monkeypatch.setattr(reg_core, "DEFAULT_NON_TMP_FIXTURE_BASE", fixture_cache)
+
+    specs = list(reg_core.build_regression_specs(suite_path=tmp_path / "none.json"))
+    spec_ids = {s.id for s in specs}
+    assert "reg_hook_coord_guard_deny_lock_conflict" in spec_ids
+    assert "reg_hook_coord_guard_deny_stale_read" in spec_ids
     monkeypatch.setattr(reg_core, "build_regression_specs", lambda: specs)
 
     payload = reg_core.run_regression_in_memory(
@@ -105,7 +217,7 @@ def test_run_regression_in_memory_hermetic_schema_and_parallel_workers(
     assert len(payload["runs"]) == 1
     run = payload["runs"][0]
     assert run["task"] == "agy_regression"
-    assert run["status"] == "success"
+    assert run["status"] == "success", run
     assert run["suite"] == "regression"
     assert run["model"] == "mockllm/model"
     assert run["model_resolution"] == "deterministic_no_llm"
@@ -116,6 +228,17 @@ def test_run_regression_in_memory_hermetic_schema_and_parallel_workers(
     assert run["pass_at_k"] == pytest.approx(1.0)
     assert run["pass_pow_k"] == pytest.approx(1.0)
     assert [s["id"] for s in run["samples"]] == [s.id for s in specs]
+    assert (fixture_cache.stat().st_mode & 0o777) == 0o700
+
+    # Mutation proof: if coord_guard fails open on conflicts, the coord_guard_deny_* specs MUST fail.
+    (env_dirs["scripts_dir"] / "coord_guard.py").write_text(
+        'import json\nprint(json.dumps({"decision": "allow", "reason": "broken pass-through"}))\n',
+        encoding="utf-8",
+    )
+    broken_payload = reg_core.run_regression_in_memory(trials=1, max_workers=2, **env_dirs)
+    broken_by_id = {s["id"]: s for s in broken_payload["runs"][0]["samples"]}
+    assert broken_by_id["reg_hook_coord_guard_deny_lock_conflict"]["passed"] == 0
+    assert broken_by_id["reg_hook_coord_guard_deny_stale_read"]["passed"] == 0
 
 
 def test_run_regression_in_memory_fails_closed_on_empty_specs_and_uncaught_exception(

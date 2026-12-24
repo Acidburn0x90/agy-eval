@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import sys
 import time
 from collections import Counter
@@ -23,7 +24,7 @@ DEFAULT_MAX_BYTES = 24000
 DEFAULT_MAX_TOKEN_DELTA = 250
 DEFAULT_ADMIT_SUITE = "security-channels"
 
-_BULLET_RE = re.compile(r"^\s*[-*]\s+(.+?)\s*$", re.MULTILINE)
+_BULLET_RE = re.compile(r"^\s*[-*+]\s+(.+?)\s*$", re.MULTILINE)
 
 
 def _normalize_bullet_counts(text: str) -> Counter[str]:
@@ -52,7 +53,9 @@ def _run_regression_in_memory(
     from agy_eval import regression_core as reg_core
 
     effective_candidate = candidate_text
-    if effective_candidate is None and candidate_path is not None and candidate_path.is_file():
+    if effective_candidate is None and candidate_path is not None and (
+        candidate_path.is_symlink() or candidate_path.is_file()
+    ):
         text, _size, err = _read_utf8_text(candidate_path)
         if err is not None or text is None:
             return False, 0.0, f"Invariant suite 'regression' could not decode candidate: {err}"
@@ -103,7 +106,9 @@ def _run_invariant_suite(
     if suite_name == "security-channels":
         ok, rate, msg = run_security_channels_in_memory()
         eff_text = candidate_text
-        if eff_text is None and candidate_path is not None and candidate_path.is_file():
+        if eff_text is None and candidate_path is not None and (
+            candidate_path.is_symlink() or candidate_path.is_file()
+        ):
             loaded_text, _size, err = _read_utf8_text(candidate_path)
             if err is not None or loaded_text is None:
                 return False, 0.0, f"Invariant suite 'security-channels' could not decode candidate: {err}"
@@ -121,12 +126,43 @@ def _run_invariant_suite(
     raise ValueError(f"Unsupported admit suite: {suite_name!r}")
 
 
-def _read_utf8_text(path: Path) -> tuple[str | None, int, str | None]:
-    raw = path.read_bytes()
+def _read_utf8_text(
+    path: Path,
+    max_cap: int = DEFAULT_MAX_BYTES,
+) -> tuple[str | None, int, str | None]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        return None, 0, f"Unable to open {path.name} safely: {exc}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, 0, f"Refusing non-regular file {path.name}"
+        cap = max(0, int(max_cap))
+        chunks: list[bytes] = []
+        remaining = cap + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as exc:
+        return None, 0, f"Unable to read {path.name}: {exc}"
+    finally:
+        os.close(fd)
+
     size = len(raw)
     try:
         return raw.decode("utf-8"), size, None
     except UnicodeDecodeError as exc:
+        if size > cap and exc.end == size and (size - exc.start) <= 3:
+            try:
+                return raw[: exc.start].decode("utf-8"), size, None
+            except UnicodeDecodeError:
+                pass
         return None, size, f"Invalid UTF-8 in {path.name}: {exc}"
 
 
@@ -151,7 +187,10 @@ def evaluate_admission(
     baseline_text = ""
     baseline_bytes: int | None = None
     if baseline_path is not None:
-        b_text, b_bytes, b_err = _read_utf8_text(baseline_path)
+        b_text, b_bytes, b_err = _read_utf8_text(
+            baseline_path,
+            max_cap=max(max_bytes, DEFAULT_MAX_BYTES * 4),
+        )
         if b_err is not None or b_text is None:
             raise ValueError(b_err or f"Unable to read baseline: {baseline_path}")
         baseline_text = b_text
@@ -162,7 +201,10 @@ def evaluate_admission(
     reasons: list[str] = []
 
     if candidate_path is not None:
-        cand_text, candidate_bytes, cand_err = _read_utf8_text(candidate_path)
+        cand_text, candidate_bytes, cand_err = _read_utf8_text(
+            candidate_path,
+            max_cap=max_bytes,
+        )
         if cand_text is not None and rule and rule.strip():
             if not has_baseline:
                 has_baseline = True
