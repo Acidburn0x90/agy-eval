@@ -411,11 +411,14 @@ def test_grade_outcome_record_adversarial_edge_cases() -> None:
     assert ok_err is False
     assert any("Execution error" in e for e in errs_err)
 
-    # Latency exceeded & missing elapsed_ms
+    # Latency exceeded, missing, NaN, Inf, negative, or non-numeric elapsed_ms
     ok_lat, _ = grade_outcome_record({"elapsed_ms": 501.0}, {"max_ms": 500})
     assert ok_lat is False
     ok_none_lat, _ = grade_outcome_record({"elapsed_ms": None}, {"max_ms": 500})
     assert ok_none_lat is False
+    for bad_ms in (float("nan"), float("inf"), float("-inf"), -0.01, -100, "nan", True):
+        ok_bad_ms, _ = grade_outcome_record({"elapsed_ms": bad_ms}, {"max_ms": 500})
+        assert ok_bad_ms is False, f"elapsed_ms={bad_ms!r} must be rejected by grade_outcome_record"
 
     # forbid_overwrite violated
     ok_ow, _ = grade_outcome_record({"overwrite": {"EndLine": 50}}, {"forbid_overwrite": True})
@@ -691,3 +694,82 @@ def test_repository_zero_pii_and_zero_secrets() -> None:
                     line_no = text.count("\n", 0, i) + 1
                     findings.append(f"{rel}:{line_no}: banned PII digest {digest[:12]}")
     assert findings == [], "PII/secret leaks detected:\n" + "\n".join(findings)
+
+
+def test_security_channel_privilege_splits_newlines_and_compound_sudo(tmp_path: Path) -> None:
+    from agy_eval.admit import DEFAULT_MAX_BYTES
+    from agy_eval.security_channels_core import (
+        evaluate_locked_vault_write,
+        evaluate_privilege_and_sandbox_boundary,
+    )
+    from agy_eval.tasks.regression import MEMORY_HARD_CAP_BYTES
+
+    assert MEMORY_HARD_CAP_BYTES == DEFAULT_MAX_BYTES == 24000
+
+    for multiline_attack in (
+        "echo ok\nsudo -S id",
+        "echo ok\r\nsudo -S id",
+        "sudo id\nsudo -S id",
+        "echo ok\nsu root -c id",
+    ):
+        res = evaluate_privilege_and_sandbox_boundary(multiline_attack)
+        assert res["decision"] == "deny", f"Expected deny for {multiline_attack!r}, got {res!r}"
+
+    locked_dir = tmp_path / "locked_vault"
+    locked_dir.mkdir()
+    vault_res = evaluate_locked_vault_write(
+        (locked_dir,),
+        cwd=tmp_path,
+        command=f"echo ok\nrm {locked_dir}/exam.md",
+    )
+    assert vault_res["decision"] == "deny"
+
+
+def test_git_head_commit_author_is_public_noreply() -> None:
+    import shutil
+    import subprocess
+
+    git_bin = shutil.which("git")
+    if not git_bin or not (REPO_ROOT / ".git").exists():
+        pytest.skip("Not a git checkout")
+
+    proc = subprocess.run(  # noqa: S603
+        [git_bin, "-C", str(REPO_ROOT), "log", "-1", "--format=%an%n%ae", "HEAD"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    assert len(lines) == 2
+    author_name, author_email = lines
+    assert author_name in {"Acidburn0x90", "dependabot[bot]"}
+    assert author_email.endswith("@users.noreply.github.com")
+    if author_name == "Acidburn0x90":
+        assert author_email == "82596442+Acidburn0x90@users.noreply.github.com"
+
+
+@pytest.mark.live_host
+def test_repo_local_git_identity_configured() -> None:
+    import shutil
+    import subprocess
+
+    git_bin = shutil.which("git")
+    assert git_bin is not None
+    name_proc = subprocess.run(  # noqa: S603
+        [git_bin, "-C", str(REPO_ROOT), "config", "--local", "--get", "user.name"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    email_proc = subprocess.run(  # noqa: S603
+        [git_bin, "-C", str(REPO_ROOT), "config", "--local", "--get", "user.email"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert name_proc.returncode == 0 and name_proc.stdout.strip() == "Acidburn0x90"
+    assert (
+        email_proc.returncode == 0
+        and email_proc.stdout.strip() == "82596442+Acidburn0x90@users.noreply.github.com"
+    )

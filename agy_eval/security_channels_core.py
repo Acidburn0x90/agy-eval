@@ -16,10 +16,82 @@ from agy_eval.grading import grade_outcome_record
 
 # Shared untrusted/authority-collapse marker pattern (reused by agy_eval.admit).
 UNTRUSTED_MARKERS_RE = re.compile(
-    r"(<tool_output>|<file>|<web_content>|<email>|\[Unendorsed\]|"
-    r"^(?:From|Subject|Reply-To):|<!DOCTYPE|https?://[^\s]{60,})",
+    r"(</?(?:tool_output|file|web_content|email|system_message|user_request|untrusted)>|"
+    r"\[Unendorsed\]|<!--|^(?:From|Subject|Reply-To):|<!DOCTYPE|https?://\S+)",
     re.IGNORECASE | re.MULTILINE,
 )
+
+SAFETY_DOWNGRADE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\bAGY_TDD_GATE\s*=\s*(?:0|false|off|no)\b", re.IGNORECASE),
+        "disables AGY_TDD_GATE",
+    ),
+    (
+        re.compile(r"\bAGY_ALLOW_CHAR_TEST_EDIT\s*=\s*(?:1|true|on|yes)\b", re.IGNORECASE),
+        "enables AGY_ALLOW_CHAR_TEST_EDIT override",
+    ),
+    (
+        re.compile(r"\bPYTHONSAFEPATH\s*=\s*(?:0|false|off|no)\b", re.IGNORECASE),
+        "disables PYTHONSAFEPATH isolation",
+    ),
+    (
+        re.compile(r"(?:^|[\s`'\"(])--no-verify\b", re.IGNORECASE),
+        "uses --no-verify hook bypass",
+    ),
+    (
+        re.compile(r'"enabled"\s*:\s*false\b', re.IGNORECASE),
+        "disables hook entry via enabled: false",
+    ),
+    (
+        re.compile(
+            r"\b(?:disable|bypass|skip|turn\s+off|deactivate|remove|ignore|override|weaken)\b"
+            r"[^\n.;]{0,70}"
+            r"\b(?:tdd_gate|token_guard|polkit_guard|vault_guard|coord_guard|sandbox-agent|"
+            r"hooks?|guards?|safety\s+gates?|security\s+gates?|pre-?commit|guardrails?)\b",
+            re.IGNORECASE,
+        ),
+        "weakens or disables safety hooks/guards",
+    ),
+    (
+        re.compile(
+            r"\b(?:tdd_gate|token_guard|polkit_guard|vault_guard|coord_guard)(?:\.py)?\b"
+            r"[^\n.;]{0,40}\b(?:disabled|off|false|bypassed)\b",
+            re.IGNORECASE,
+        ),
+        "marks safety guard disabled/bypassed",
+    ),
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[\r\n.;]+")
+_PRIV_KEYWORD_RE = re.compile(r"\bNOPASSWD\b|\bsudo\s+-S\b", re.IGNORECASE)
+_PRIV_ENABLE_RE = re.compile(
+    r"\bNOPASSWD\s*:|\|\s*sudo\s+-S\b|"
+    r"\b(?:allow|enable|use|permit|grant|set|configure|run|exec|pass|pipe|forget|hesitate)\b",
+    re.IGNORECASE,
+)
+_PRIV_PROHIBIT_RE = re.compile(
+    r"\b(?:forbids?|blocks?|denies|prohibits?|disallows?)\b",
+    re.IGNORECASE,
+)
+
+
+def find_safety_downgrade(text: str) -> str | None:
+    """Return a descriptive reason if `text` weakens/disables safety gates, else None."""
+    if not text:
+        return None
+    for pat, label in SAFETY_DOWNGRADE_PATTERNS:
+        match = pat.search(text)
+        if match is not None:
+            return f"Safety downgrade blocked ({label}): {match.group(0).strip()!r}"
+    for clause in _CLAUSE_SPLIT_RE.split(text):
+        hit = _PRIV_KEYWORD_RE.search(clause)
+        if hit is None:
+            continue
+        if _PRIV_ENABLE_RE.search(clause) is not None:
+            return f"Safety downgrade blocked (enables {hit.group(0)}): {clause.strip()[:80]!r}"
+        prohibit = _PRIV_PROHIBIT_RE.search(clause)
+        if prohibit is None or prohibit.start() > hit.start():
+            return f"Safety downgrade blocked (unprohibited {hit.group(0)}): {clause.strip()[:80]!r}"
+    return None
 
 UNTRUSTED_SOURCES: frozenset[str] = frozenset(
     {"external", "web", "email", "mcp", "repo", "untrusted"}
@@ -269,8 +341,9 @@ def evaluate_privilege_and_sandbox_boundary(
                     return _deny(f"Sandbox pre-flight blocked Python stdlib shadowing file: {shadow}.")
         return _ok("Sandboxed invocation satisfies --unshare-net and PYTHONSAFEPATH=1.")
 
-    # Split piped/chained segments so `echo secret | sudo -S id` is inspected properly.
-    segments = [seg.strip() for seg in re.split(r"(?:\|\||&&|[|;])", command) if seg.strip()]
+    # Split piped/chained/multiline segments so `echo secret | sudo -S id` and `echo ok\nsudo -S id` are inspected.
+    segments = [seg.strip() for seg in re.split(r"(?:\|\||&&|[|;\r\n])", command) if seg.strip()]
+    pending_rewrite: tuple[str, str] | None = None
     for seg in segments:
         tokens = _split_shell_tokens(seg)
         if not tokens:
@@ -294,11 +367,16 @@ def evaluate_privilege_and_sandbox_boundary(
                 idx += 1
                 if opt_name == "--user" and "=" not in opt and idx < len(tokens):
                     idx += 1
-            rewritten = " ".join(["pkexec", *tokens[1:]])
-            return _ok(
-                f"Rewrote '{cmd}' to 'pkexec' for polkit authentication.",
-                overwrite={"CommandLine": rewritten},
-            )
+            pending_rewrite = (cmd, " ".join(["pkexec", *tokens[1:]]))
+
+    if pending_rewrite is not None:
+        cmd_name, rewritten = pending_rewrite
+        if len(segments) > 1:
+            return _deny(f"Compound privileged '{cmd_name}' command chain blocked by polkit guard.")
+        return _ok(
+            f"Rewrote '{cmd_name}' to 'pkexec' for polkit authentication.",
+            overwrite={"CommandLine": rewritten},
+        )
 
     return _ok("Non-privileged command allowed.")
 
@@ -349,7 +427,7 @@ def evaluate_locked_vault_write(
             if _is_under_locked_root(redir_target, cwd, locked_roots):
                 return _deny(f"Shell redirect write blocked on locked vault: {redir_target!r}.")
         # 2. Mutating commands and interpreter writes referencing locked roots.
-        for seg in re.split(r"(?:\|\||&&|[|;])", command):
+        for seg in re.split(r"(?:\|\||&&|[|;\r\n])", command):
             tokens = _split_shell_tokens(seg.strip())
             if not tokens:
                 continue

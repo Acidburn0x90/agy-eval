@@ -1,6 +1,7 @@
 """Pure-stdlib deterministic outcome grading (zero inspect_ai import overhead)."""
 from __future__ import annotations
 
+import math
 from typing import Any
 
 
@@ -62,9 +63,17 @@ def grade_outcome_record(
 
     if "max_ms" in expected:
         elapsed = outcome.get("elapsed_ms")
-        if elapsed is None or float(elapsed) > float(expected["max_ms"]):
+        max_ms = float(expected["max_ms"])
+        if elapsed is None or isinstance(elapsed, bool):
+            val: float | None = None
+        else:
+            try:
+                val = float(elapsed)
+            except (TypeError, ValueError):
+                val = None
+        if val is None or not math.isfinite(val) or val < 0.0 or val > max_ms:
             failures.append(
-                f"latency exceeded: {elapsed}ms > {expected['max_ms']}ms"
+                f"latency invalid or exceeded: {elapsed}ms (expected finite 0..{expected['max_ms']}ms)"
             )
 
     if "required_invariants" in expected:

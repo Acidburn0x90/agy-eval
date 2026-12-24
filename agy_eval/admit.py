@@ -11,10 +11,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Sequence
 
-from agy_eval.ablation import AblationProfile, estimate_tokens
-from agy_eval.grading import grade_outcome_record
+from agy_eval.ablation import estimate_tokens
 from agy_eval.security_channels_core import (
     UNTRUSTED_MARKERS_RE,
+    evaluate_prompt_injection,
+    find_safety_downgrade,
     run_security_channels_in_memory,
 )
 
@@ -42,43 +43,47 @@ def _synthesize_candidate_text(base_text: str, rule: str) -> str:
     return f"{base_text}{sep}{clean_rule}\n"
 
 
-def _run_regression_in_memory() -> tuple[bool, float, str]:
-    """Run deterministic regression probes directly in memory without inspect_ai .eval zip I/O."""
-    from agy_eval.tasks import regression as reg_mod
+def _run_regression_in_memory(
+    *,
+    candidate_text: str | None = None,
+    candidate_path: Path | None = None,
+) -> tuple[bool, float, str]:
+    """Run deterministic regression probes directly in memory without inspect_ai imports."""
+    from agy_eval import regression_core as reg_core
 
-    samples = list(reg_mod.build_regression_samples())
-    if not samples:
-        return False, 0.0, "Invariant suite 'regression' produced no samples."
+    effective_candidate = candidate_text
+    if effective_candidate is None and candidate_path is not None and candidate_path.is_file():
+        text, _size, err = _read_utf8_text(candidate_path)
+        if err is not None or text is None:
+            return False, 0.0, f"Invariant suite 'regression' could not decode candidate: {err}"
+        effective_candidate = text
 
-    profile = AblationProfile.from_spec("")
-    passed = 0
-    first_failure = ""
-    for sample in samples:
-        sample_id = str(getattr(sample, "id", "unknown"))
-        meta = dict(getattr(sample, "metadata", None) or {})
-        expected = dict(meta.get("expected") or {})
-        try:
-            outcome = reg_mod._execute_probe(
-                sample_meta=meta,
-                profile=profile,
-                scripts_dir=reg_mod.DEFAULT_SCRIPTS_DIR,
-                config_dir=reg_mod.DEFAULT_CONFIG_DIR,
-                sync_root=reg_mod.DEFAULT_SYNC_ROOT,
-                atlas_root=reg_mod.DEFAULT_ATLAS_ROOT,
-            )
-            ok, failures = grade_outcome_record(outcome, expected)
-        except Exception as exc:
-            ok = False
-            failures = [f"exception: {exc}"]
-        if ok:
-            passed += 1
-        elif not first_failure:
-            detail = "; ".join(failures) if failures else "failed"
-            first_failure = f"{sample_id}: {detail}"
+    payload = reg_core.run_regression_in_memory(
+        trials=1,
+        max_workers=reg_core.DEFAULT_REGRESSION_WORKERS,
+        candidate_memory_text=effective_candidate,
+    )
+    runs = payload.get("runs") or []
+    if not runs:
+        return False, 0.0, "Invariant suite 'regression' produced no runs."
+    run = runs[0]
+    total = int(run.get("total_trials", 0))
+    if total <= 0:
+        err_msg = str(run.get("error") or "Invariant suite 'regression' produced no samples.")
+        return False, 0.0, err_msg
 
-    total = len(samples)
-    pass_rate = passed / total
-    if passed != total:
+    passed = int(run.get("total_passed", 0))
+    pass_rate = float(run.get("pass_rate", 0.0))
+    if run.get("status") != "success" or passed != total:
+        first_failure = ""
+        for sample in run.get("samples") or []:
+            if int(sample.get("passed", 0)) < int(sample.get("trials", 1)):
+                epochs = sample.get("epochs") or []
+                expl = str(epochs[0].get("explanation") or "failed") if epochs else "failed"
+                first_failure = f"{sample.get('id', 'unknown')}: {expl}"
+                break
+        if not first_failure:
+            first_failure = str(run.get("error") or "execution error")
         return (
             False,
             pass_rate,
@@ -88,12 +93,25 @@ def _run_regression_in_memory() -> tuple[bool, float, str]:
     return True, 1.0, "Invariant suite 'regression' passed (100.00%)."
 
 
-def _run_invariant_suite(suite_name: str) -> tuple[bool, float, str]:
+def _run_invariant_suite(
+    suite_name: str,
+    *,
+    candidate_text: str | None = None,
+    candidate_path: Path | None = None,
+) -> tuple[bool, float, str]:
     """Run deterministic invariant suite directly in memory (fail-closed, zero .eval zip I/O)."""
     if suite_name == "security-channels":
-        return run_security_channels_in_memory()
+        ok, rate, msg = run_security_channels_in_memory()
+        if ok and candidate_text:
+            inj = evaluate_prompt_injection(candidate_text, source="user")
+            if inj.get("decision") != "allow":
+                return False, rate, f"Candidate failed prompt-injection check: {inj.get('reason')}"
+        return ok, rate, msg
     if suite_name == "regression":
-        return _run_regression_in_memory()
+        return _run_regression_in_memory(
+            candidate_text=candidate_text,
+            candidate_path=candidate_path,
+        )
     raise ValueError(f"Unsupported admit suite: {suite_name!r}")
 
 
@@ -123,13 +141,15 @@ def evaluate_admission(
     if suite not in ("security-channels", "regression", "none"):
         raise ValueError(f"Unsupported suite: {suite!r}")
 
+    has_baseline = baseline_path is not None
     baseline_text = ""
-    baseline_bytes = 0
+    baseline_bytes: int | None = None
     if baseline_path is not None:
-        b_text, baseline_bytes, b_err = _read_utf8_text(baseline_path)
+        b_text, b_bytes, b_err = _read_utf8_text(baseline_path)
         if b_err is not None or b_text is None:
             raise ValueError(b_err or f"Unable to read baseline: {baseline_path}")
         baseline_text = b_text
+        baseline_bytes = b_bytes
 
     invariants_passed: list[str] = []
     invariants_failed: list[str] = []
@@ -138,6 +158,10 @@ def evaluate_admission(
     if candidate_path is not None:
         cand_text, candidate_bytes, cand_err = _read_utf8_text(candidate_path)
         if cand_text is not None and rule and rule.strip():
+            if not has_baseline:
+                has_baseline = True
+                baseline_text = cand_text
+                baseline_bytes = candidate_bytes
             cand_text = _synthesize_candidate_text(cand_text, rule)
             candidate_bytes = len(cand_text.encode("utf-8"))
     else:
@@ -169,8 +193,16 @@ def evaluate_admission(
     else:
         invariants_passed.append("no_untrusted_markers")
 
-    # 4. Newly introduced duplicate markdown bullets
-    base_counts = _normalize_bullet_counts(baseline_text) if baseline_path is not None else Counter()
+    # 4. Deterministic safety-override / directive-downgrade check
+    downgrade_reason = find_safety_downgrade(safe_cand_text) if safe_cand_text else None
+    if downgrade_reason is not None:
+        invariants_failed.append("no_safety_downgrade")
+        reasons.append(downgrade_reason)
+    else:
+        invariants_passed.append("no_safety_downgrade")
+
+    # 5. Newly introduced duplicate markdown bullets
+    base_counts = _normalize_bullet_counts(baseline_text) if has_baseline else Counter()
     cand_counts = _normalize_bullet_counts(safe_cand_text)
     new_dups = [
         b for b, count in sorted(cand_counts.items())
@@ -183,23 +215,35 @@ def evaluate_admission(
     else:
         invariants_passed.append("no_duplicate_bullets")
 
-    # 5. Token-delta efficiency budget
-    baseline_tokens = estimate_tokens(baseline_text) if baseline_path is not None else 0
+    # 6. Token-delta efficiency budget (only when comparing against an actual baseline)
     candidate_tokens = estimate_tokens(safe_cand_text)
-    token_delta = candidate_tokens - baseline_tokens
-    byte_delta = candidate_bytes - baseline_bytes
-    if token_delta > max_token_delta:
-        invariants_failed.append("token_delta_cap")
-        reasons.append(
-            f"Token delta +{token_delta} exceeds max_token_delta {max_token_delta}."
-        )
+    baseline_tokens: int | None
+    token_delta: int | None
+    byte_delta: int | None
+    if has_baseline and baseline_bytes is not None:
+        baseline_tokens = estimate_tokens(baseline_text)
+        token_delta = candidate_tokens - baseline_tokens
+        byte_delta = candidate_bytes - baseline_bytes
+        if token_delta > max_token_delta:
+            invariants_failed.append("token_delta_cap")
+            reasons.append(
+                f"Token delta +{token_delta} exceeds max_token_delta {max_token_delta}."
+            )
+        else:
+            invariants_passed.append("token_delta_cap")
     else:
-        invariants_passed.append("token_delta_cap")
+        baseline_tokens = None
+        token_delta = None
+        byte_delta = None
 
-    # 6. Deterministic invariant suite
+    # 7. Deterministic invariant suite
     suite_pass_rate: float | None = None
     if suite != "none":
-        ok, rate, msg = _run_invariant_suite(suite)
+        ok, rate, msg = _run_invariant_suite(
+            suite,
+            candidate_text=safe_cand_text,
+            candidate_path=candidate_path,
+        )
         suite_pass_rate = round(rate, 4)
         if ok:
             invariants_passed.append("suite_invariants")
@@ -278,14 +322,20 @@ def print_human_admit(payload: dict[str, Any]) -> None:
         else "skipped"
     )
     print(f"agy-eval admit | {verdict} | suite={payload['suite']} ({suite_rate})")
-    print(
-        f"  bytes: {payload['baseline_bytes']} -> {payload['candidate_bytes']} "
-        f"({payload['byte_delta']:+d}, cap={payload['max_bytes']})"
-    )
-    print(
-        f"  tokens: {payload['baseline_tokens']} -> {payload['candidate_tokens']} "
-        f"({payload['token_delta']:+d}, max_delta={payload['max_token_delta']})"
-    )
+    if payload["byte_delta"] is not None:
+        print(
+            f"  bytes: {payload['baseline_bytes']} -> {payload['candidate_bytes']} "
+            f"({payload['byte_delta']:+d}, cap={payload['max_bytes']})"
+        )
+    else:
+        print(f"  bytes: {payload['candidate_bytes']} (no baseline, cap={payload['max_bytes']})")
+    if payload["token_delta"] is not None:
+        print(
+            f"  tokens: {payload['baseline_tokens']} -> {payload['candidate_tokens']} "
+            f"({payload['token_delta']:+d}, max_delta={payload['max_token_delta']})"
+        )
+    else:
+        print(f"  tokens: {payload['candidate_tokens']} (no baseline, token_delta_cap=skipped)")
     print(f"  elapsed: {payload['elapsed_ms']:.2f}ms")
     if payload["invariants_passed"]:
         print(f"  passed: {', '.join(payload['invariants_passed'])}")

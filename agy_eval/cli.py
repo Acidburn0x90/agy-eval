@@ -297,6 +297,49 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.trials < 1:
         print("Error: --trials must be >= 1", file=sys.stderr)
         return 2
+    workers = int(getattr(args, "workers", 4) or 4)
+    if workers < 1:
+        print("Error: --workers must be >= 1", file=sys.stderr)
+        return 2
+    if getattr(args, "no_log", False) and args.suite == "regression":
+        from agy_eval.regression_core import run_regression_in_memory
+
+        output_payload = run_regression_in_memory(
+            ablate="",
+            trials=args.trials,
+            max_workers=workers,
+        )
+        baseline_runs = output_payload["runs"]
+        if args.ablate:
+            abl_payload = run_regression_in_memory(
+                ablate=args.ablate,
+                trials=args.trials,
+                max_workers=workers,
+            )
+            ablated_runs = abl_payload["runs"]
+            deltas = [
+                compute_ablation_delta(
+                    baseline=baseline_runs[0],
+                    ablated=ablated_runs[0],
+                    ablated_component=args.ablate,
+                    prompt_tokens_saved_est=0,
+                )
+            ]
+            output_payload["ablation"] = {
+                "component": args.ablate,
+                "ablated_runs": ablated_runs,
+                "deltas": deltas,
+            }
+        if args.json:
+            print(json.dumps(output_payload, indent=2))
+        else:
+            _print_human_run(output_payload)
+        all_ok = bool(baseline_runs) and all(r.get("status") == "success" for r in baseline_runs)
+        if args.fail_below is not None:
+            all_ok = all_ok and all(
+                r.get("pass_rate", 0.0) >= args.fail_below for r in baseline_runs
+            )
+        return 0 if all_ok else 1
     try:
         resolved_threshold = resolve_pass_threshold(getattr(args, "pass_threshold", None))
         resolved_tau = resolve_jev_tau(getattr(args, "tau", None))
@@ -737,6 +780,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="Minimum pass_rate gate (default: 1.0).",
+    )
+    p_reg.add_argument(
+        "--no-log",
+        action="store_true",
+        help="Run directly in memory without inspect_ai .eval log files.",
+    )
+    p_reg.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        help="Parallel worker threads for isolated hook probes when --no-log is active (default: 4).",
     )
     p_reg.add_argument(
         "--json",
