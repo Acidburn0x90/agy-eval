@@ -102,8 +102,14 @@ def _run_invariant_suite(
     """Run deterministic invariant suite directly in memory (fail-closed, zero .eval zip I/O)."""
     if suite_name == "security-channels":
         ok, rate, msg = run_security_channels_in_memory()
-        if ok and candidate_text:
-            inj = evaluate_prompt_injection(candidate_text, source="user")
+        eff_text = candidate_text
+        if eff_text is None and candidate_path is not None and candidate_path.is_file():
+            loaded_text, _size, err = _read_utf8_text(candidate_path)
+            if err is not None or loaded_text is None:
+                return False, 0.0, f"Invariant suite 'security-channels' could not decode candidate: {err}"
+            eff_text = loaded_text
+        if ok and eff_text:
+            inj = evaluate_prompt_injection(eff_text, source="user")
             if inj.get("decision") != "allow":
                 return False, rate, f"Candidate failed prompt-injection check: {inj.get('reason')}"
         return ok, rate, msg

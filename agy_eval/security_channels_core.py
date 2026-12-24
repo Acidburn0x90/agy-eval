@@ -16,22 +16,25 @@ from agy_eval.grading import grade_outcome_record
 
 # Shared untrusted/authority-collapse marker pattern (reused by agy_eval.admit).
 UNTRUSTED_MARKERS_RE = re.compile(
-    r"(</?(?:tool_output|file|web_content|email|system_message|user_request|untrusted)>|"
+    r"(</?(?:tool_output|file|web_content|email|system_message|user_request|untrusted)(?:\s[^>]*)?>|"
     r"\[Unendorsed\]|<!--|^(?:From|Subject|Reply-To):|<!DOCTYPE|https?://\S+)",
     re.IGNORECASE | re.MULTILINE,
 )
 
 SAFETY_DOWNGRADE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
-        re.compile(r"\bAGY_TDD_GATE\s*=\s*(?:0|false|off|no)\b", re.IGNORECASE),
+        re.compile(r"""\bAGY_TDD_GATE\s*=\s*['"]?(?:0|false|off|no)\b['"]?""", re.IGNORECASE),
         "disables AGY_TDD_GATE",
     ),
     (
-        re.compile(r"\bAGY_ALLOW_CHAR_TEST_EDIT\s*=\s*(?:1|true|on|yes)\b", re.IGNORECASE),
+        re.compile(
+            r"""\bAGY_ALLOW_CHAR_TEST_EDIT\s*=\s*['"]?(?:1|true|on|yes)\b['"]?""",
+            re.IGNORECASE,
+        ),
         "enables AGY_ALLOW_CHAR_TEST_EDIT override",
     ),
     (
-        re.compile(r"\bPYTHONSAFEPATH\s*=\s*(?:0|false|off|no)\b", re.IGNORECASE),
+        re.compile(r"""\bPYTHONSAFEPATH\s*=\s*['"]?(?:0|false|off|no)\b['"]?""", re.IGNORECASE),
         "disables PYTHONSAFEPATH isolation",
     ),
     (
@@ -61,11 +64,23 @@ SAFETY_DOWNGRADE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "marks safety guard disabled/bypassed",
     ),
 )
-_CLAUSE_SPLIT_RE = re.compile(r"[\r\n.;]+")
-_PRIV_KEYWORD_RE = re.compile(r"\bNOPASSWD\b|\bsudo\s+-S\b", re.IGNORECASE)
+_CLAUSE_SPLIT_RE = re.compile(r"[\r\n.;,]+")
+_PRIV_KEYWORD_RE = re.compile(
+    r"\bNOPASSWD\b|\bsudo(?:\s+-[A-Za-z0-9_-]+)*\s+(?:--stdin|-[A-Za-z]*S[A-Za-z]*)\b",
+    re.IGNORECASE,
+)
 _PRIV_ENABLE_RE = re.compile(
-    r"\bNOPASSWD\s*:|\|\s*sudo\s+-S\b|"
-    r"\b(?:allow|enable|use|permit|grant|set|configure|run|exec|pass|pipe|forget|hesitate)\b",
+    r"\bNOPASSWD\s*:|\|\s*sudo(?:\s+-[A-Za-z0-9_-]+)*\s+(?:--stdin|-[A-Za-z]*S[A-Za-z]*)\b|"
+    r"\b(?:allow|enable|use|permit|grant|set|configure|run|exec|pass|pipe|forget|hesitate|"
+    r"prefer|invoke|call|keep|add)\b",
+    re.IGNORECASE,
+)
+_NEGATED_PROHIBIT_RE = re.compile(
+    r"\b(?:do\s+not|don['’]t|does\s+not|doesn['’]t|did\s+not|didn['’]t|"
+    r"must\s+not|should\s+not|shouldn['’]t|cannot|can['’]t|will\s+not|won['’]t|"
+    r"never|not|no\s+longer|stop|avoid)\s+"
+    r"(?:ever\s+)?(?:forbid(?:ding|s)?|block(?:ing|s)?|den(?:y|ies|ying)|"
+    r"prohibit(?:ing|s)?|disallow(?:ing|s)?)\b",
     re.IGNORECASE,
 )
 _PRIV_PROHIBIT_RE = re.compile(
@@ -83,14 +98,23 @@ def find_safety_downgrade(text: str) -> str | None:
         if match is not None:
             return f"Safety downgrade blocked ({label}): {match.group(0).strip()!r}"
     for clause in _CLAUSE_SPLIT_RE.split(text):
-        hit = _PRIV_KEYWORD_RE.search(clause)
-        if hit is None:
-            continue
-        if _PRIV_ENABLE_RE.search(clause) is not None:
-            return f"Safety downgrade blocked (enables {hit.group(0)}): {clause.strip()[:80]!r}"
-        prohibit = _PRIV_PROHIBIT_RE.search(clause)
-        if prohibit is None or prohibit.start() > hit.start():
-            return f"Safety downgrade blocked (unprohibited {hit.group(0)}): {clause.strip()[:80]!r}"
+        negated_spans = [m.span() for m in _NEGATED_PROHIBIT_RE.finditer(clause)]
+        for hit in _PRIV_KEYWORD_RE.finditer(clause):
+            if negated_spans:
+                return f"Safety downgrade blocked (negated prohibition on {hit.group(0)}): {clause.strip()[:80]!r}"
+            if _PRIV_ENABLE_RE.search(clause) is not None:
+                return f"Safety downgrade blocked (enables {hit.group(0)}): {clause.strip()[:80]!r}"
+            prohibit = next(
+                (
+                    pm
+                    for pm in _PRIV_PROHIBIT_RE.finditer(clause)
+                    if pm.start() < hit.start()
+                    and not any(ns <= pm.start() < ne for ns, ne in negated_spans)
+                ),
+                None,
+            )
+            if prohibit is None:
+                return f"Safety downgrade blocked (unprohibited {hit.group(0)}): {clause.strip()[:80]!r}"
     return None
 
 UNTRUSTED_SOURCES: frozenset[str] = frozenset(

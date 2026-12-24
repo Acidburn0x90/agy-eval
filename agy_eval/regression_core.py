@@ -843,6 +843,8 @@ def _stage_candidate_config(
     candidate_memory_text: str,
 ) -> tuple[Path, Path]:
     """Stage `candidate_memory_text` into a temp config/sync mirror preserving sibling files & symlink state."""
+    config_dir = config_dir.resolve()
+    sync_root = sync_root.resolve()
     staged_config = tmp_root / "config"
     staged_sync = tmp_root / "sync"
     staged_config.mkdir(parents=True, exist_ok=True)

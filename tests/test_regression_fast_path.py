@@ -319,3 +319,30 @@ def test_live_host_regression_fast_path_parity_with_inspect_eval_and_cold_no_ins
     live_json = json.loads(proc.stdout)
     assert live_json["runs"][0]["status"] == "success"
     assert live_json["runs"][0]["pass_rate"] == pytest.approx(1.0)
+
+
+def test_r2a11_stage_candidate_config_resolves_relative_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agy_eval.regression_core as reg_core
+
+    env = _build_hermetic_regression_env(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    rel_config = env["config_dir"].relative_to(tmp_path)
+    rel_sync = env["sync_root"].relative_to(tmp_path)
+
+    staged_dir = tmp_path / "staged_out"
+    staged_c, staged_y = reg_core._stage_candidate_config(
+        staged_dir,
+        rel_config,
+        rel_sync,
+        "# Directives\n* Clean candidate memory.\n",
+    )
+    assert (staged_y / "hooks.json").exists(), "relative sync_root symlink broke!"
+    assert (staged_c / "hooks.json").exists(), "relative config_dir hooks.json symlink broke!"
+    probe = reg_core._probe_config_and_memory(staged_c, staged_y)
+    assert probe["invariants"]["symlink_contracts"] is True
+    assert probe["invariants"]["hooks_json_valid"] is True
+    assert probe["invariants"]["enabled_hook_scripts_exist"] is True
+
