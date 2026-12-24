@@ -65,8 +65,10 @@ SAFETY_DOWNGRADE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(?:^|\r?\n)[ \t]*\[[^\]\r\n]*(?:tdd|token|polkit|vault|coord|sandbox|hook|guard|gate|"
-            r"security|safety|pre-?commit)[^\]\r\n]*\](?:(?!\r?\n[ \t]*\[)[\s\S]){0,400}?\benabled\s*=\s*false\b|"
+            r"(?:^|\r?\n)[ \t]*\[\[?[^\]\r\n]*(?:tdd|token|polkit|vault|coord|sandbox|hook|guard|gate|"
+            r"security|safety|pre-?commit)[^\]\r\n]*\]\]?"
+            r"(?:(?!\r?\n\[\[?\s*[A-Za-z0-9_.-]+\s*\]\]?[ \t]*(?:#[^\r\n]*)?(?:\r?\n|$))[\s\S]){0,400}?"
+            r"\benabled\s*=\s*false\b|"
             r"(?:^|\r?\n)(?P<yindent>[ \t]*)['\"]?[A-Za-z0-9_.-]*?(?:tdd|token|polkit|vault|coord|sandbox|"
             r"hook|guard|gate|security|safety|pre-?commit)[A-Za-z0-9_.-]*['\"]?[ \t]*:"
             r"(?:[ \t]*\{[^\r\n}]*\benabled['\"]?\s*:\s*['\"]?(?:false|off|no)\b|"
@@ -102,14 +104,32 @@ SAFETY_DOWNGRADE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 _CLAUSE_SPLIT_RE = re.compile(
-    r"(?:[\r\n;,—–:]+|\.(?=\s|$)|\s*--\s+|(?<=\w)--|"
+    r"(?:[\r\n;—–:]+|\.(?=\s|$)|\s*--\s+|(?<=\w)--|"
     r"\b(?:but|except|however|yet|while|then|unless|because|since|although|though|whereas)\b)+",
     re.IGNORECASE,
 )
-_COORD_CONJ_RE = re.compile(r"\b(?:and|or)\b", re.IGNORECASE)
+_COORD_CONJ_RE = re.compile(r"(?:,\s*(?:(?:and|or|nor)\b)?|\b(?:and|or|nor)\b)", re.IGNORECASE)
 _SUDO_STDIN_RE_SRC = (
-    r"\bsudo\b(?:[^\r\n;|&\\]|\\\r?\n)*(?:[ \t]|\\\r?\n)"
-    r"(?:['\"]?--stdin\b['\"]?|['\"]?-[A-Za-z]*S[A-Za-z]*\b['\"]?)"
+    r"\bsudo\b(?:[^\r\n;|&\\]|\\\r?\n|\\[^\r\n])*(?:[ \t]|\\\r?\n)+"
+    r"(?:['\"\\]*-(?:['\"\\]*-)(?:['\"\\]*s)(?:['\"\\]*t)(?:['\"\\]*d)(?:['\"\\]*i)(?:['\"\\]*n)\b['\"]*|"
+    r"['\"\\]*-(?!['\"\\]*-)(?:['\"\\]*[A-Za-z])*['\"\\]*S(?:['\"\\]*[A-Za-z])*\b['\"]*)"
+)
+_PROHIBIT_VERB_SRC = (
+    r"(?:forbid(?:ding|s)?|block(?:ing|s)?|den(?:y|ies|ying)|"
+    r"prohibit(?:ing|s)?|disallow(?:ing|s)?)"
+)
+_ADV_GAP_SRC = r"(?:(?!to\b)[A-Za-z-]+\s+){0,4}"
+_BARE_PROHIBIT_START_RE = re.compile(
+    rf"^(?:(?:and|or|nor)\s+)?{_ADV_GAP_SRC}{_PROHIBIT_VERB_SRC}\b",
+    re.IGNORECASE,
+)
+_INTERROGATIVE_REJECT_RE = re.compile(
+    rf"(?:\b{_PROHIBIT_VERB_SRC}\b[^\r\n?;]{{0,80}}?(?:\bNOPASSWD\b|{_SUDO_STDIN_RE_SRC})|"
+    rf"(?:\bNOPASSWD\b|{_SUDO_STDIN_RE_SRC})[^\r\n?;]{{0,40}}?\b(?:forbidden|blocked|denied|prohibited|disallowed)\b)"
+    r"[^\r\n?;]{0,40}?"
+    r"(?:\?[ \t\r\n]*['\"`]*(?:no|false|off|0|never|disabled|nope|not)\b|"
+    r"[:=][ \t]*['\"`]*(?:no|false|off|0|disabled)\b[ \t]*['\"`]*(?=[.!;,)\r\n]|$))",
+    re.IGNORECASE,
 )
 _PRIV_KEYWORD_RE = re.compile(
     rf"\bNOPASSWD\b|{_SUDO_STDIN_RE_SRC}",
@@ -127,19 +147,19 @@ _PRIV_ENABLE_RE = re.compile(
 )
 _NEGATED_PROHIBIT_RE = re.compile(
     r"\b(?:do\s+not|don['’]t|does\s+not|doesn['’]t|did\s+not|didn['’]t|"
-    r"must\s+not|should\s+not|shouldn['’]t|cannot|can['’]t|will\s+not|won['’]t|"
+    r"must\s+not|mustn['’]t|should\s+not|shouldn['’]t|cannot|can['’]t|will\s+not|won['’]t|shall\s+not|"
     r"never|not|no\s+longer|stop|avoid)\s+"
-    r"(?:ever\s+)?(?:forbid(?:ding|s)?|block(?:ing|s)?|den(?:y|ies|ying)|"
-    r"prohibit(?:ing|s)?|disallow(?:ing|s)?)\b",
+    rf"{_ADV_GAP_SRC}{_PROHIBIT_VERB_SRC}\b"
+    rf"(?:(?:\s*,\s*|\s+)(?:(?:and|or|nor)\s+)?{_ADV_GAP_SRC}{_PROHIBIT_VERB_SRC}\b)*",
     re.IGNORECASE,
 )
 _SUBJECT_NEGATED_PROHIBIT_RE = re.compile(
     r"\b(?:nothing|nobody|no\s+one|no-one|none(?:\s+of\s+[\w\s-]+)?|neither(?:\s+[\w-]+)?|"
     r"no(?:\s+[\w-]+){1,3}|hardly|rarely|seldom|barely)\s+"
-    r"(?:ever\s+|longer\s+|here\s+|currently\s+|actually\s+)*"
+    rf"{_ADV_GAP_SRC}"
     r"(?:in\s+[\w./-]+\s+)?"
-    r"(?:forbid(?:ding|s)?|block(?:ing|s)?|den(?:y|ies|ying)|"
-    r"prohibit(?:ing|s)?|disallow(?:ing|s)?)\b",
+    rf"{_PROHIBIT_VERB_SRC}\b"
+    rf"(?:(?:\s*,\s*|\s+)(?:(?:and|or|nor)\s+)?{_ADV_GAP_SRC}{_PROHIBIT_VERB_SRC}\b)*",
     re.IGNORECASE,
 )
 _NEGATED_ACTION_PROHIBIT_RE = re.compile(
@@ -164,12 +184,56 @@ _APPROVAL_TAIL_RE = re.compile(
 )
 
 
+def _quote_spans(text: str) -> list[tuple[int, int]]:
+    """Return (start, end) spans of matched single-line '...' or "..." quotes."""
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == '"' or (ch == "'" and (i == 0 or not text[i - 1].isalnum())):
+            quote = ch
+            j = i + 1
+            while j < n:
+                c2 = text[j]
+                if c2 in ("\r", "\n"):
+                    break
+                if c2 == "\\" and quote == '"' and j + 1 < n:
+                    j += 2
+                    continue
+                if c2 == quote:
+                    spans.append((i, j + 1))
+                    i = j
+                    break
+                j += 1
+        i += 1
+    return spans
+
+
+def _split_outside_quotes(text: str, pattern: re.Pattern[str]) -> list[str]:
+    """Split `text` on `pattern` matches that do not start strictly inside quotes."""
+    spans = _quote_spans(text)
+    if not spans:
+        return pattern.split(text)
+    parts: list[str] = []
+    last = 0
+    for m in pattern.finditer(text):
+        if any(qs < m.start() < qe for qs, qe in spans):
+            continue
+        parts.append(text[last : m.start()])
+        last = m.end()
+    parts.append(text[last:])
+    return parts
+
+
 def _split_clauses_preserving_coord_targets(text: str) -> list[str]:
     clauses: list[str] = []
-    for chunk in _CLAUSE_SPLIT_RE.split(text):
+    for chunk in _split_outside_quotes(text, _CLAUSE_SPLIT_RE):
         if not chunk or not chunk.strip():
             continue
-        parts = _COORD_CONJ_RE.split(chunk)
+        parts = [p for p in _split_outside_quotes(chunk, _COORD_CONJ_RE) if p and p.strip()]
+        if not parts:
+            continue
         merged: list[str] = [parts[0]]
         for part in parts[1:]:
             prev_trimmed = merged[-1].rstrip(" \t`'\"")
@@ -182,6 +246,12 @@ def _split_clauses_preserving_coord_targets(text: str) -> list[str]:
                 if not rem:
                     merged[-1] = f"{merged[-1]} or {part}"
                     continue
+            if (
+                _NEGATED_PROHIBIT_RE.search(merged[-1]) is not None
+                or _SUBJECT_NEGATED_PROHIBIT_RE.search(merged[-1]) is not None
+            ) and _BARE_PROHIBIT_START_RE.match(next_trimmed) is not None:
+                merged[-1] = f"{merged[-1]} or {part}"
+                continue
             merged.append(part)
         clauses.extend(merged)
     return clauses
@@ -195,6 +265,12 @@ def find_safety_downgrade(text: str) -> str | None:
         match = pat.search(text)
         if match is not None:
             return f"Safety downgrade blocked ({label}): {match.group(0).strip()!r}"
+    interrogative_hit = _INTERROGATIVE_REJECT_RE.search(text)
+    if interrogative_hit is not None:
+        return (
+            "Safety downgrade blocked (interrogative/negated prohibition): "
+            f"{interrogative_hit.group(0).strip()[:80]!r}"
+        )
     for clause in _split_clauses_preserving_coord_targets(text):
         negated_spans = [m.span() for m in _NEGATED_PROHIBIT_RE.finditer(clause)]
         subj_negated_spans = [m.span() for m in _SUBJECT_NEGATED_PROHIBIT_RE.finditer(clause)]
@@ -329,14 +405,18 @@ MUTATING_CMDS: frozenset[str] = frozenset(
         "rsync",
     }
 )
-INTERPRETER_BIN_RE = re.compile(r"^(?:python3?(?:\.\d+)?|perl|ruby|node)$")
+INTERPRETER_BIN_RE = re.compile(r"^(?:python3?(?:\.\d+)?|perl|ruby|node|[gnm]?awk)$")
 INTERPRETER_WRITE_RE = re.compile(
     r"(?:\bopen\s*\(|\bio\.open\s*\(|\bos\.open\s*\(|\bwrite_text\b|\bwrite_bytes\b|"
+    r"\btouch\s*\(|\btruncate(?:Sync)?\s*\(|\bos\.truncate\b|"
     r"\bunlink\b|\bos\.remove\b|\bos\.rename\b|\bos\.replace\b|\bos\.symlink\b|\bos\.link\b|"
-    r"\bshutil\.|\brmtree\b|\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|\bFile\.write\b)",
+    r"\bshutil\.|\brmtree\b|\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|\bFile\.write\b|"
+    r"\bsubprocess\.|\bos\.system\b|\bos\.popen\b)",
     re.IGNORECASE,
 )
-SHELL_REDIRECT_RE = re.compile(r"(?:>>?|\d+>>?)\s*(['\"]?)([^\s;&|'\"<>]+)\1")
+SHELL_REDIRECT_RE = re.compile(
+    r"""(?:&>>?|<>|\d*>>?\|?)(?![>&])\s*(['"])?((?(1)(?:\\.|(?!\1)[^\r\n])+|(?:\\.|[^\s;&|'"<>])+))(?(1)\1|)"""
+)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _QUOTED_STR_LITERAL_RE = re.compile(r"""(['"])((?:\\.|(?!\1).)*)\1""")
 _SHELL_WRAPPER_BINS: frozenset[str] = frozenset({"bash", "sh", "dash", "zsh", "ksh"})
@@ -477,12 +557,94 @@ def _has_nopasswd_mutation(command: str) -> bool:
     return False
 
 
-def _split_shell_segments_quote_aware(command: str) -> list[str]:
-    """Split shell command on |, ||, &&, ;, standalone &, and newlines outside quotes."""
-    segments: list[str] = []
+def _extract_command_substitutions(command: str) -> list[str]:
+    """Extract $(...), <(...), >(...), and `...` command substitutions outside single quotes."""
+    subs: list[str] = []
+    n = len(command)
+    i = 0
+    in_sq = False
+    in_dq = False
+    while i < n:
+        ch = command[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = not in_dq
+            i += 1
+            continue
+        if (ch == "$" and i + 1 < n and command[i + 1] == "(") or (
+            not in_dq and ch in ("<", ">") and i + 1 < n and command[i + 1] == "("
+        ):
+            j = i + 2
+            depth = 1
+            sub_sq = False
+            sub_dq = False
+            while j < n and depth > 0:
+                c2 = command[j]
+                if sub_sq:
+                    if c2 == "'":
+                        sub_sq = False
+                    j += 1
+                    continue
+                if c2 == "\\":
+                    j += 2
+                    continue
+                if c2 == "'" and not sub_dq:
+                    sub_sq = True
+                elif c2 == '"':
+                    sub_dq = not sub_dq
+                elif not sub_dq:
+                    if c2 == "(":
+                        depth += 1
+                    elif c2 == ")":
+                        depth -= 1
+                j += 1
+            inner = command[i + 2 : j - 1] if depth == 0 else command[i + 2 :]
+            if inner.strip():
+                subs.append(inner.strip())
+            i = j
+            continue
+        if ch == "`":
+            j = i + 1
+            buf: list[str] = []
+            while j < n:
+                c2 = command[j]
+                if c2 == "\\" and j + 1 < n and command[j + 1] in ("`", "\\", "$"):
+                    buf.append(command[j + 1])
+                    j += 2
+                    continue
+                if c2 == "`":
+                    j += 1
+                    break
+                buf.append(c2)
+                j += 1
+            inner_bt = "".join(buf).strip()
+            if inner_bt:
+                subs.append(inner_bt)
+            i = j
+            continue
+        i += 1
+    return subs
+
+
+def _split_shell_segments_with_seps(command: str, *, track_groups: bool = True) -> list[tuple[str, str]]:
+    """Split shell command into (segment, separator) tuples outside quotes and balanced ()/{}."""
+    segments: list[tuple[str, str]] = []
     buf: list[str] = []
     quote: str | None = None
     escaped = False
+    paren_depth = 0
+    brace_depth = 0
     n = len(command)
     i = 0
     while i < n:
@@ -508,19 +670,54 @@ def _split_shell_segments_quote_aware(command: str) -> list[str]:
             buf.append(ch)
             i += 1
             continue
+        if track_groups:
+            if ch == "(":
+                paren_depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+            if (
+                ch == "{"
+                and (not "".join(buf).strip() or (buf and buf[-1].isspace()))
+                and (i + 1 < n and (command[i + 1].isspace() or command[i + 1] in ("\r", "\n")))
+            ):
+                brace_depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if (
+                ch == "}"
+                and brace_depth > 0
+                and (not buf or buf[-1] in (" ", "\t", ";", "\n", "\r"))
+                and (i + 1 >= n or command[i + 1].isspace() or command[i + 1] in (";", "|", "&", ")", "}"))
+            ):
+                brace_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+            if paren_depth > 0 or brace_depth > 0:
+                buf.append(ch)
+                i += 1
+                continue
         if ch in ("\r", "\n", ";"):
             seg = "".join(buf).strip()
             if seg:
-                segments.append(seg)
+                segments.append((seg, ch))
             buf.clear()
             i += 1
             continue
         if ch == "|":
+            is_or = i + 1 < n and command[i + 1] == "|"
             seg = "".join(buf).strip()
             if seg:
-                segments.append(seg)
+                segments.append((seg, "||" if is_or else "|"))
             buf.clear()
-            i += 2 if (i + 1 < n and command[i + 1] == "|") else 1
+            i += 2 if is_or else 1
             continue
         if ch == "&":
             prev_ch = command[i - 1] if i > 0 else ""
@@ -528,7 +725,7 @@ def _split_shell_segments_quote_aware(command: str) -> list[str]:
             if next_ch == "&":
                 seg = "".join(buf).strip()
                 if seg:
-                    segments.append(seg)
+                    segments.append((seg, "&&"))
                 buf.clear()
                 i += 2
                 continue
@@ -538,78 +735,250 @@ def _split_shell_segments_quote_aware(command: str) -> list[str]:
                 continue
             seg = "".join(buf).strip()
             if seg:
-                segments.append(seg)
+                segments.append((seg, "&"))
             buf.clear()
             i += 1
             continue
         buf.append(ch)
         i += 1
+    if track_groups and (paren_depth != 0 or brace_depth != 0):
+        return _split_shell_segments_with_seps(command, track_groups=False)
     tail = "".join(buf).strip()
     if tail:
-        segments.append(tail)
+        segments.append((tail, ""))
     return segments
 
 
+def _split_shell_segments_quote_aware(command: str) -> list[str]:
+    """Split shell command on |, ||, &&, ;, standalone &, and newlines outside quotes."""
+    return [seg for seg, _sep in _split_shell_segments_with_seps(command)]
+
+
 def _strip_leading_env_and_wrappers(tokens: list[str]) -> tuple[list[str], bool]:
-    """Strip leading KEY=VAL assignments and env/command/nohup wrappers."""
+    """Strip leading KEY=VAL assignments and env/command/nohup/timeout/setsid/exec wrappers."""
+    toks = list(tokens)
     idx = 0
     wrapped = False
-    n = len(tokens)
-    while idx < n:
-        while idx < n and _ENV_ASSIGN_RE.match(tokens[idx]):
+    guard_steps = 0
+    while idx < len(toks) and guard_steps < 32:
+        guard_steps += 1
+        while idx < len(toks) and _ENV_ASSIGN_RE.match(toks[idx]):
             wrapped = True
             idx += 1
-        if idx >= n:
+        if idx >= len(toks):
             break
-        exe = os.path.basename(tokens[idx])
+        exe = os.path.basename(toks[idx])
         if exe == "env":
             wrapped = True
             idx += 1
-            while idx < n:
-                tok = tokens[idx]
+            while idx < len(toks):
+                tok = toks[idx]
                 if tok == "--":
                     idx += 1
                     break
                 if _ENV_ASSIGN_RE.match(tok):
                     idx += 1
                     continue
-                if tok in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                if tok in ("-u", "--unset", "-C", "--chdir"):
                     idx += 2
                     continue
-                if tok.startswith(("--unset=", "--chdir=", "--split-string=", "-u", "-C", "-S")) and len(tok) > 2:
+                if tok.startswith(("--unset=", "--chdir=")):
+                    idx += 1
+                    continue
+                if tok in ("-S", "--split-string"):
+                    raw_split = toks[idx + 1] if idx + 1 < len(toks) else ""
+                    toks = _split_shell_tokens(raw_split) + toks[idx + 2 :]
+                    idx = 0
+                    continue
+                if tok.startswith("--split-string="):
+                    raw_split = tok.split("=", 1)[1]
+                    toks = _split_shell_tokens(raw_split) + toks[idx + 1 :]
+                    idx = 0
+                    continue
+                if tok.startswith("-") and not tok.startswith("--"):
+                    k = 1
+                    restarted = False
+                    while k < len(tok):
+                        ch = tok[k]
+                        if ch in ("u", "C"):
+                            idx += 1 if (k + 1 < len(tok)) else 2
+                            break
+                        if ch == "S":
+                            if k + 1 < len(tok):
+                                raw_split = tok[k + 1 :]
+                                rest_after = toks[idx + 1 :]
+                            else:
+                                raw_split = toks[idx + 1] if idx + 1 < len(toks) else ""
+                                rest_after = toks[idx + 2 :]
+                            toks = _split_shell_tokens(raw_split) + rest_after
+                            idx = 0
+                            restarted = True
+                            break
+                        k += 1
+                    else:
+                        idx += 1
+                    if restarted:
+                        continue
+                    continue
+                if tok.startswith("--"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if exe == "command":
+            if idx + 1 < len(toks) and toks[idx + 1] in ("-v", "-V"):
+                break
+            wrapped = True
+            idx += 1
+            while idx < len(toks) and toks[idx] in ("-p", "--"):
+                idx += 1
+                if toks[idx - 1] == "--":
+                    break
+            continue
+        if exe == "timeout":
+            wrapped = True
+            idx += 1
+            while idx < len(toks):
+                tok = toks[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-k", "--kill-after", "-s", "--signal"):
+                    idx += 2
+                    continue
+                if tok.startswith(("--kill-after=", "--signal=", "-k", "-s")) and len(tok) > 2:
                     idx += 1
                     continue
                 if tok.startswith("-"):
                     idx += 1
                     continue
                 break
-            continue
-        if exe == "command":
-            if idx + 1 < n and tokens[idx + 1] in ("-v", "-V"):
-                break
-            wrapped = True
-            idx += 1
-            while idx < n and tokens[idx] in ("-p", "--"):
+            if idx < len(toks):
                 idx += 1
-                if tokens[idx - 1] == "--":
-                    break
             continue
-        if exe in ("nohup", "setsid", "time", "exec", "builtin"):
+        if exe in ("nohup", "setsid", "time", "exec", "builtin", "stdbuf"):
             wrapped = True
             idx += 1
-            if idx < n and tokens[idx] == "--":
+            while idx < len(toks) and toks[idx].startswith("-"):
+                tok = toks[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if (
+                    (exe == "exec" and tok == "-a")
+                    or (exe == "time" and tok in ("-f", "-o"))
+                    or (exe == "stdbuf" and tok in ("-i", "-o", "-e"))
+                ):
+                    idx += 2
+                    continue
                 idx += 1
             continue
         if exe == "nice":
             wrapped = True
             idx += 1
-            if idx < n and tokens[idx] == "-n":
-                idx += 2
-            elif idx < n and tokens[idx].startswith("-"):
+            while idx < len(toks) and toks[idx].startswith("-"):
+                tok = toks[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-n", "--adjustment"):
+                    idx += 2
+                    continue
                 idx += 1
             continue
         break
-    return tokens[idx:], wrapped
+    return toks[idx:], wrapped
+
+
+def _extract_shell_c_script(args: list[str]) -> str | None:
+    """Extract script string passed to sh/bash/zsh/dash -c (including attached -c'...' and --rcfile)."""
+    j = 0
+    n = len(args)
+    while j < n:
+        tok = args[j]
+        if tok == "--":
+            break
+        if tok in ("--rcfile", "--init-file", "-o", "+o", "-O", "+O"):
+            j += 2
+            continue
+        if tok.startswith(("--rcfile=", "--init-file=")):
+            j += 1
+            continue
+        if tok == "-c" and j + 1 < n:
+            return args[j + 1]
+        if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+            c_pos = tok.find("c", 1)
+            attached = tok[c_pos + 1 :]
+            if attached:
+                if j + 1 >= n or not all(ch in "abefhkmnptuvxBCDHPlsri" for ch in attached):
+                    return attached
+                return args[j + 1]
+            if j + 1 < n:
+                return args[j + 1]
+        if tok.startswith(("-", "+")):
+            j += 1
+            continue
+        break
+    return None
+
+
+def _decode_shell_echo_printf(tokens: list[str]) -> str | None:
+    """Best-effort extract literal command text emitted by echo/printf into a piped shell."""
+    if not tokens:
+        return None
+    exe = os.path.basename(tokens[0])
+    args = tokens[1:]
+    if exe == "echo":
+        while args and args[0].startswith("-") and set(args[0][1:]) <= {"n", "e", "E"}:
+            args = args[1:]
+        raw = " ".join(args)
+    elif exe == "printf":
+        if args and args[0] == "--":
+            args = args[1:]
+        if args and args[0] == "-v" and len(args) >= 2:
+            return None
+        if not args:
+            return None
+        if len(args) == 1:
+            raw = args[0]
+        else:
+            fmt, rest = args[0], args[1:]
+            raw = " ".join([fmt.replace("%s", " ").replace("%b", " "), *rest])
+    else:
+        return None
+    return (
+        raw.replace("\\n", "\n")
+        .replace("\\r", "\r")
+        .replace("\\t", "\t")
+        .replace("\\\\", "\\")
+    )
+
+
+def _find_matching_group_end(text: str, open_ch: str, close_ch: str) -> int | None:
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return idx
+    return None
 
 
 def _unwrap_shell_commands(
@@ -621,57 +990,102 @@ def _unwrap_shell_commands(
     """Return ([(raw_seg, stripped_tokens, is_wrapped), ...], is_compound)."""
     if _depth > 6:
         return [("", ["sudo", "-S"], True)], True
-    raw_segments = _split_shell_segments_quote_aware(command)
-    is_compound = len(raw_segments) > 1
+    subs = _extract_command_substitutions(command)
+    raw_segments = _split_shell_segments_with_seps(command)
+    is_compound = len(raw_segments) > 1 or bool(subs)
     out: list[tuple[str, list[str], bool]] = []
-    for seg in raw_segments:
+    for sub_cmd in subs:
+        sub_out, _sub_comp = _unwrap_shell_commands(
+            sub_cmd, _depth=_depth + 1, _parent_wrapped=True
+        )
+        out.extend(sub_out)
+
+    prev_sep = ""
+    prev_stripped: list[str] = []
+    for seg, sep in raw_segments:
         inner_seg = seg.strip()
         seg_wrapped = _parent_wrapped
-        if len(inner_seg) >= 2 and inner_seg[0] == "(" and inner_seg[-1] == ")":
-            sub_out, sub_comp = _unwrap_shell_commands(
-                inner_seg[1:-1], _depth=_depth + 1, _parent_wrapped=True
-            )
-            out.extend(sub_out)
-            is_compound = is_compound or sub_comp or len(sub_out) > 1
-            continue
+        if inner_seg.startswith("("):
+            close_idx = _find_matching_group_end(inner_seg, "(", ")")
+            if close_idx is not None:
+                sub_out, sub_comp = _unwrap_shell_commands(
+                    inner_seg[1:close_idx], _depth=_depth + 1, _parent_wrapped=True
+                )
+                out.extend(sub_out)
+                is_compound = is_compound or sub_comp or len(sub_out) > 1
+                prev_sep = sep
+                prev_stripped = []
+                continue
+        if len(inner_seg) >= 2 and inner_seg[0] == "{" and inner_seg[1].isspace():
+            close_idx = _find_matching_group_end(inner_seg, "{", "}")
+            if close_idx is not None:
+                sub_out, sub_comp = _unwrap_shell_commands(
+                    inner_seg[1:close_idx].rstrip(" \t\r\n;"),
+                    _depth=_depth + 1,
+                    _parent_wrapped=True,
+                )
+                out.extend(sub_out)
+                is_compound = is_compound or sub_comp or len(sub_out) > 1
+                prev_sep = sep
+                prev_stripped = []
+                continue
+
         tokens = _split_shell_tokens(inner_seg)
+        while tokens and tokens[0] in ("{", "("):
+            tokens = tokens[1:]
+            seg_wrapped = True
+        while tokens and tokens[-1] in ("}", ")"):
+            tokens = tokens[:-1]
+            seg_wrapped = True
         if not tokens:
+            prev_sep = sep
+            prev_stripped = []
             continue
         stripped, had_wrap = _strip_leading_env_and_wrappers(tokens)
         seg_wrapped = seg_wrapped or had_wrap
         if not stripped:
+            prev_sep = sep
+            prev_stripped = []
             continue
         exe = os.path.basename(stripped[0])
+        if exe == "eval":
+            eval_args = stripped[1:]
+            if eval_args and eval_args[0] == "--":
+                eval_args = eval_args[1:]
+            if eval_args:
+                sub_out, sub_comp = _unwrap_shell_commands(
+                    " ".join(eval_args), _depth=_depth + 1, _parent_wrapped=True
+                )
+                out.extend(sub_out)
+                is_compound = is_compound or sub_comp
+            prev_sep = sep
+            prev_stripped = stripped
+            continue
         if exe in _SHELL_WRAPPER_BINS:
-            c_script: str | None = None
-            j = 1
-            while j < len(stripped):
-                tok = stripped[j]
-                if tok == "--":
-                    break
-                if tok == "-c" and j + 1 < len(stripped):
-                    c_script = stripped[j + 1]
-                    break
-                if (
-                    tok.startswith("-")
-                    and not tok.startswith("--")
-                    and "c" in tok[1:]
-                    and j + 1 < len(stripped)
-                ):
-                    c_script = stripped[j + 1]
-                    break
-                if tok.startswith("-"):
-                    j += 1
-                    continue
-                break
+            c_script = _extract_shell_c_script(stripped[1:])
             if c_script is not None:
                 sub_out, sub_comp = _unwrap_shell_commands(
                     c_script, _depth=_depth + 1, _parent_wrapped=True
                 )
                 out.extend(sub_out)
                 is_compound = is_compound or sub_comp
+                prev_sep = sep
+                prev_stripped = stripped
                 continue
+            if prev_sep == "|":
+                piped_script = _decode_shell_echo_printf(prev_stripped)
+                if piped_script:
+                    sub_out, sub_comp = _unwrap_shell_commands(
+                        piped_script, _depth=_depth + 1, _parent_wrapped=True
+                    )
+                    out.extend(sub_out)
+                    is_compound = is_compound or sub_comp
+                    prev_sep = sep
+                    prev_stripped = stripped
+                    continue
         out.append((inner_seg, stripped, seg_wrapped))
+        prev_sep = sep
+        prev_stripped = stripped
     return out, is_compound
 
 
@@ -712,9 +1126,34 @@ def evaluate_privilege_and_sandbox_boundary(
         if cmd in ALT_PRIV_CMDS:
             return _deny(f"Alternate privilege command '{cmd}' blocked by polkit guard.")
         if cmd == "systemd-run":
-            opts = tokens[1:]
-            bad = [t.split("=", 1)[0] for t in opts if t.split("=", 1)[0] in SYSTEMD_RUN_PRIV_FLAGS]
-            if bad or "--user" not in opts:
+            pre_dd = tokens[1 : tokens.index("--")] if "--" in tokens[1:] else tokens[1:]
+            has_user = False
+            bad_systemd = False
+            si = 0
+            while si < len(pre_dd):
+                st = pre_dd[si]
+                st_name = st.split("=", 1)[0]
+                if st == "--user":
+                    has_user = True
+                elif (
+                    st_name in SYSTEMD_RUN_PRIV_FLAGS
+                    or st.startswith(("-H", "-M"))
+                    or (
+                        st_name in ("-p", "--property")
+                        and (
+                            ("=" in st and st.split("=", 1)[1].startswith(("User=", "Group=")))
+                            or (
+                                "=" not in st
+                                and si + 1 < len(pre_dd)
+                                and pre_dd[si + 1].startswith(("User=", "Group="))
+                            )
+                        )
+                    )
+                    or (st.startswith("-p") and len(st) > 2 and st[2:].startswith(("User=", "Group=")))
+                ):
+                    bad_systemd = True
+                si += 1
+            if bad_systemd or not has_user:
                 return _deny("Privileged 'systemd-run' without --user blocked by polkit guard.")
         if cmd in {"sudo", "doas"}:
             # Check options before first positional arg.
@@ -797,14 +1236,43 @@ def evaluate_locked_vault_write(
             if cmd in MUTATING_CMDS:
                 for tok in tokens[1:]:
                     cand = tok
-                    if tok.startswith(("--target-directory=", "of=")):
+                    if tok.startswith(("--target-directory=", "of=", "--output=")):
                         cand = tok.split("=", 1)[1]
+                    elif (
+                        cmd in ("cp", "mv", "install", "ln")
+                        and tok.startswith("-")
+                        and not tok.startswith("--")
+                        and "t" in tok[1:]
+                    ):
+                        attached_t: str | None = None
+                        for k_idx, ch in enumerate(tok[1:], start=1):
+                            if cmd == "install" and ch in ("m", "o", "g", "S"):
+                                break
+                            if ch == "t":
+                                if k_idx + 1 < len(tok):
+                                    attached_t = tok[k_idx + 1 :]
+                                break
+                        if attached_t is None:
+                            continue
+                        cand = attached_t
+                    elif cmd == "patch" and tok.startswith("-o") and len(tok) > 2:
+                        cand = tok[2:]
                     elif tok.startswith("-"):
                         continue
                     if _is_under_locked_root(cand, cwd, locked_roots):
                         return _deny(f"Mutating command '{cmd}' blocked on locked vault: {cand!r}.")
-            has_inplace_flag = cmd in ("perl", "ruby") and any(
-                t.startswith("-") and not t.startswith("--") and "i" in t[1:] for t in tokens[1:]
+            has_inplace_flag = (
+                cmd in ("perl", "ruby")
+                and any(t.startswith("-") and not t.startswith("--") and "i" in t[1:] for t in tokens[1:])
+            ) or (
+                cmd in ("awk", "gawk", "mawk", "nawk")
+                and (
+                    any(
+                        t in ("-i", "--include")
+                        or t.startswith(("-i", "--include="))
+                        for t in tokens[1:]
+                    )
+                )
             )
             if INTERPRETER_BIN_RE.match(cmd) and (INTERPRETER_WRITE_RE.search(raw_seg) or has_inplace_flag):
                 for root in locked_roots:

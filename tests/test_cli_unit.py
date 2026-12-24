@@ -376,8 +376,9 @@ def test_rotate_eval_logs_under_limit_and_unlink_oserror(
     f2 = tmp_path / "b.eval"
     f2.write_text("2", encoding="utf-8")
 
-    def _deny_unlink(self: Path, missing_ok: bool = False) -> None:
+    def _deny_os_unlink(*_args: Any, **_kwargs: Any) -> None:
         raise OSError("locked")
 
-    monkeypatch.setattr(Path, "unlink", _deny_unlink)
+    monkeypatch.setattr(cli.os, "unlink", _deny_os_unlink)
     assert cli.rotate_eval_logs(tmp_path, max_logs=1) == []
+    assert f1.exists() and f2.exists()

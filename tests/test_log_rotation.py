@@ -89,6 +89,67 @@ def test_rotate_eval_logs_rejects_symlinked_log_dir(tmp_path: Path) -> None:
     assert len(list(real_dir.glob("*.eval"))) == 4
 
 
+def test_cli_and_rotate_reject_symlinked_log_dir_and_ancestors_before_resolve(tmp_path: Path) -> None:
+    from agy_eval import cli
+
+    real_parent = tmp_path / "real_parent"
+    real_logs = real_parent / "nested"
+    real_logs.mkdir(parents=True)
+    base_ts = 1_700_000_000.0
+    for i in range(4):
+        _touch_eval(real_logs, f"keep_{i:02d}.eval", base_ts + i * 10)
+
+    sym_logs = tmp_path / "sym_logs"
+    sym_logs.symlink_to(real_logs)
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_parent)
+    via_sym_ancestor = sym_parent / "nested"
+
+    # 1. rotate_eval_logs rejects symlinked ancestor directories too
+    with pytest.raises(ValueError, match="symlink"):
+        rotate_eval_logs(via_sym_ancestor, max_logs=1)
+
+    # 2. cmd_run rejects both direct symlink and symlinked ancestor BEFORE .resolve()
+    for bad_dir in (sym_logs, via_sym_ancestor):
+        rc_run = cli.main(
+            [
+                "run",
+                "--suite",
+                "security-channels",
+                "--log-dir",
+                str(bad_dir),
+                "--max-logs",
+                "1",
+                "--json",
+            ]
+        )
+        assert rc_run == 2, f"Expected cmd_run exit 2 for symlink log_dir {bad_dir}"
+
+    # 3. cmd_sweep (ablate sweep) rejects both direct symlink and symlinked ancestor BEFORE .resolve()
+    for bad_dir in (sym_logs, via_sym_ancestor):
+        rc_sweep = cli.main(
+            [
+                "sweep",
+                "--k",
+                "1",
+                "--rules",
+                "json-schema-rule",
+                "--model",
+                "mockllm/model",
+                "--judge-mode",
+                "mock",
+                "--max-logs",
+                "1",
+                "--log-dir",
+                str(bad_dir),
+                "--json",
+            ]
+        )
+        assert rc_sweep == 2, f"Expected cmd_sweep exit 2 for symlink log_dir {bad_dir}"
+
+    assert len(list(real_logs.glob("*.eval"))) == 4
+
+
 
 @pytest.mark.live_host
 def test_cli_regression_shorthand_and_sweep_k_max_logs_and_thresholds(tmp_path: Path) -> None:

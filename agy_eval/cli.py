@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -67,30 +69,90 @@ def resolve_max_logs(explicit: int | None = None) -> int:
     return val
 
 
+def _reject_symlink_path_or_ancestors(raw_path: Path) -> None:
+    """Reject `raw_path` if it or any prefix/ancestor component is a symlink."""
+    expanded = raw_path.expanduser()
+    probes: list[Path] = []
+    if not expanded.is_absolute():
+        acc = Path()
+        for part in expanded.parts:
+            acc = acc / part if str(acc) != "." else Path(part)
+            probes.append(acc)
+        joined = Path.cwd() / expanded
+    else:
+        joined = expanded
+    acc_abs = Path(joined.parts[0]) if joined.parts else joined
+    probes.append(acc_abs)
+    for part in joined.parts[1:]:
+        acc_abs = acc_abs / part
+        probes.append(acc_abs)
+    lexical = Path(os.path.abspath(str(joined)))
+    probes.extend([lexical, *lexical.parents])
+    for candidate in probes:
+        if candidate.is_symlink():
+            raise ValueError(f"Refusing symlinked log_dir or ancestor: {candidate}")
+
+
+def _validate_and_resolve_log_dir(raw_log_dir: str | Path) -> Path:
+    raw = Path(raw_log_dir).expanduser()
+    _reject_symlink_path_or_ancestors(raw)
+    return raw.resolve()
+
+
 def rotate_eval_logs(log_dir: Path, max_logs: int | None = None) -> list[Path]:
     """Keep only the newest `max_logs` regular *.eval files in `log_dir`."""
     limit = resolve_max_logs(max_logs)
-    if log_dir.is_symlink():
-        raise ValueError(f"Refusing to rotate eval logs in symlinked log_dir: {log_dir}")
+    _reject_symlink_path_or_ancestors(log_dir)
     if limit == 0 or not log_dir.is_dir():
         return []
-    eval_files = [p for p in log_dir.glob("*.eval") if not p.is_symlink() and p.is_file()]
-    if len(eval_files) <= limit:
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        dir_fd = os.open(log_dir, open_flags)
+    except OSError as exc:
+        if log_dir.is_symlink() or exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing to rotate eval logs in symlinked log_dir: {log_dir}") from exc
         return []
-    eval_files.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
-    to_remove = eval_files[limit:]
-    removed: list[Path] = []
-    for old_path in to_remove:
-        if log_dir.is_symlink():
-            raise ValueError(f"Refusing to rotate eval logs in symlinked log_dir: {log_dir}")
-        if old_path.is_symlink():
-            continue
-        try:
-            old_path.unlink(missing_ok=True)
-            removed.append(old_path)
-        except OSError:
-            continue
-    return removed
+    try:
+        entries: list[tuple[int, str]] = []
+        for name in os.listdir(dir_fd):
+            if not name.endswith(".eval"):
+                continue
+            try:
+                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            entries.append((st.st_mtime_ns, name))
+        if len(entries) <= limit:
+            return []
+        entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        to_remove = entries[limit:]
+        removed: list[Path] = []
+        file_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        for _mtime_ns, name in to_remove:
+            _reject_symlink_path_or_ancestors(log_dir)
+            try:
+                st_now = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if not stat.S_ISREG(st_now.st_mode):
+                    continue
+                probe_fd = os.open(name, file_flags, dir_fd=dir_fd)
+                os.close(probe_fd)
+                os.unlink(name, dir_fd=dir_fd)
+                removed.append(log_dir / name)
+            except OSError:
+                continue
+        return removed
+    finally:
+        os.close(dir_fd)
 
 
 def _resolve_model(suite: str, explicit_model: str | None) -> tuple[str, str]:
@@ -350,6 +412,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         resolved_threshold = resolve_pass_threshold(getattr(args, "pass_threshold", None))
         resolved_tau = resolve_jev_tau(getattr(args, "tau", None))
         resolved_max_logs = resolve_max_logs(getattr(args, "max_logs", None))
+        log_dir = _validate_and_resolve_log_dir(args.log_dir)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -359,7 +422,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if args.suite == "all"
         else [args.suite]
     )
-    log_dir = Path(args.log_dir).expanduser().resolve()
 
     baseline_runs: list[dict[str, Any]] = []
     for suite_name in suites:
@@ -474,6 +536,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         resolved_threshold = resolve_pass_threshold(args.pass_threshold)
         resolved_tau = resolve_jev_tau(args.tau)
         resolved_max_logs = resolve_max_logs(args.max_logs)
+        log_dir = _validate_and_resolve_log_dir(args.log_dir)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -487,7 +550,6 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     else:
         rules = list(CAPABILITY_RULE_KEYS)
 
-    log_dir = Path(args.log_dir).expanduser().resolve()
     t0 = time.perf_counter()
     baseline_summary, _ = _run_single_suite(
         suite_name="capability",
@@ -631,7 +693,11 @@ def _cmd_admit(args: argparse.Namespace) -> int:
 
 
 def _cmd_view(args: argparse.Namespace) -> int:
-    log_dir = Path(args.log_dir).expanduser().resolve()
+    try:
+        log_dir = _validate_and_resolve_log_dir(args.log_dir)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     log_dir.mkdir(parents=True, exist_ok=True)
     inspect_bin = Path(sys.prefix) / "bin" / "inspect"
     if not inspect_bin.is_file():
