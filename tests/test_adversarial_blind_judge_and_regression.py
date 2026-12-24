@@ -509,8 +509,19 @@ def test_ci_workflow_valid_yaml_and_offline_mock_pytest() -> None:
     assert "actions/checkout@v" not in wf_text
     assert "astral-sh/setup-uv@v" not in wf_text
 
-    # Verify SHA-pinned astral-sh/setup-uv with activate-environment & cache keyed on pyproject.toml
+    # Verify SHA-pinned actions/checkout in test job sets fetch-depth: 0 for full-history PII scan
     steps = job["steps"]
+    checkout_steps = [
+        step
+        for step in steps
+        if str(step.get("uses", "")).startswith("actions/checkout@")
+    ]
+    assert len(checkout_steps) == 1
+    assert checkout_steps[0].get("with", {}).get("fetch-depth") == 0, (
+        "CI test job actions/checkout must set fetch-depth: 0 for full-history Zero-PII gate"
+    )
+
+    # Verify SHA-pinned astral-sh/setup-uv with activate-environment & cache keyed on pyproject.toml
     uv_steps = [
         step
         for step in steps
@@ -741,7 +752,9 @@ def _assert_git_history_public_noreply_and_zero_pii(
     *,
     git_bin: str,
     min_full_commits: int = 1,
+    allow_shallow: bool = False,
 ) -> int:
+    import os
     import subprocess
 
     shallow_proc = subprocess.run(  # noqa: S603
@@ -752,6 +765,10 @@ def _assert_git_history_public_noreply_and_zero_pii(
     )
     assert shallow_proc.returncode == 0, shallow_proc.stderr
     is_shallow = shallow_proc.stdout.strip().lower() == "true"
+    if os.environ.get("GITHUB_ACTIONS") == "true" and not allow_shallow:
+        assert not is_shallow, (
+            "CI checkout must not be shallow (set fetch-depth: 0 on actions/checkout)"
+        )
 
     author_proc = subprocess.run(  # noqa: S603
         [git_bin, "-C", str(repo_dir), "log", "--all", "HEAD", "--format=%an <%ae>"],
@@ -828,11 +845,13 @@ def test_git_head_commit_author_is_public_noreply() -> None:
     _assert_git_history_public_noreply_and_zero_pii(
         REPO_ROOT,
         git_bin=git_bin,
-        min_full_commits=17,
+        min_full_commits=18,
     )
 
 
-def test_git_history_zero_pii_catches_non_head_commit_and_handles_shallow_clone(tmp_path: Path) -> None:
+def test_git_history_zero_pii_catches_non_head_commit_and_handles_shallow_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import os
     import shutil
     import subprocess
@@ -906,7 +925,17 @@ def test_git_history_zero_pii_catches_non_head_commit_and_handles_shallow_clone(
     )
     assert clone_proc.returncode == 0, clone_proc.stderr
     _run_git(shallow_ci, "checkout", "--detach", "HEAD")
-    assert _assert_git_history_public_noreply_and_zero_pii(shallow_ci, git_bin=git_bin, min_full_commits=17) == 1
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with pytest.raises(AssertionError, match="shallow"):
+        _assert_git_history_public_noreply_and_zero_pii(shallow_ci, git_bin=git_bin, min_full_commits=18)
+    assert (
+        _assert_git_history_public_noreply_and_zero_pii(
+            shallow_ci, git_bin=git_bin, min_full_commits=18, allow_shallow=True
+        )
+        == 1
+    )
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    assert _assert_git_history_public_noreply_and_zero_pii(shallow_ci, git_bin=git_bin, min_full_commits=18) == 1
 
 
 @pytest.mark.live_host

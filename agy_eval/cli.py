@@ -70,6 +70,8 @@ def resolve_max_logs(explicit: int | None = None) -> int:
 def rotate_eval_logs(log_dir: Path, max_logs: int | None = None) -> list[Path]:
     """Keep only the newest `max_logs` regular *.eval files in `log_dir`."""
     limit = resolve_max_logs(max_logs)
+    if log_dir.is_symlink():
+        raise ValueError(f"Refusing to rotate eval logs in symlinked log_dir: {log_dir}")
     if limit == 0 or not log_dir.is_dir():
         return []
     eval_files = [p for p in log_dir.glob("*.eval") if not p.is_symlink() and p.is_file()]
@@ -79,6 +81,8 @@ def rotate_eval_logs(log_dir: Path, max_logs: int | None = None) -> list[Path]:
     to_remove = eval_files[limit:]
     removed: list[Path] = []
     for old_path in to_remove:
+        if log_dir.is_symlink():
+            raise ValueError(f"Refusing to rotate eval logs in symlinked log_dir: {log_dir}")
         if old_path.is_symlink():
             continue
         try:

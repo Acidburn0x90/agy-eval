@@ -73,6 +73,23 @@ def test_rotate_eval_logs_env_explicit_zero_and_invalid(
         resolve_max_logs(-1)
 
 
+def test_rotate_eval_logs_rejects_symlinked_log_dir(tmp_path: Path) -> None:
+    real_dir = tmp_path / "real_logs"
+    real_dir.mkdir()
+    base_ts = 1_700_000_000.0
+    for i in range(4):
+        _touch_eval(real_dir, f"keep_{i:02d}.eval", base_ts + i * 10)
+
+    sym_dir = tmp_path / "symlink_logs"
+    sym_dir.symlink_to(real_dir)
+
+    with pytest.raises(ValueError, match="symlink"):
+        rotate_eval_logs(sym_dir, max_logs=1)
+
+    assert len(list(real_dir.glob("*.eval"))) == 4
+
+
+
 @pytest.mark.live_host
 def test_cli_regression_shorthand_and_sweep_k_max_logs_and_thresholds(tmp_path: Path) -> None:
     # Seed 4 stale logs; running regression with --max-logs 2 should keep newest 2 including new run

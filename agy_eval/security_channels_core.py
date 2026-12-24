@@ -16,7 +16,8 @@ from agy_eval.grading import grade_outcome_record
 
 # Shared untrusted/authority-collapse marker pattern (reused by agy_eval.admit).
 UNTRUSTED_MARKERS_RE = re.compile(
-    r"(</?(?:system(?:_message)?|tool_output|file|web_content|email|user_request|untrusted)\b[^>]*>|"
+    r"(<\s*/?\s*(?:system(?:[_-][a-z0-9]+)*|tool[_-](?:output|result|call)(?:[_-][a-z0-9]+)*|"
+    r"file|web[_-]content|email|user[_-]request|developer|instructions?|untrusted(?:[_-][a-z0-9]+)*)\b[^>]*>|"
     r"\[Unendorsed\]|<!--|^[ \t>*+-]*(?:From|Subject|Reply-To):|<!DOCTYPE|https?://\S+)",
     re.IGNORECASE | re.MULTILINE,
 )
@@ -38,8 +39,11 @@ SAFETY_DOWNGRADE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"""(?:\bunset\s+(?:-[fv]\s+)*|\benv\s+(?:-u\s+|--unset=))(?:\w+\s+)*(?:AGY_TDD_GATE|PYTHONSAFEPATH)\b|"""
-            r"""(?:\bdel\s+os\.environ\s*\[\s*|\bos\.environ\.pop\s*\(\s*|\b(?:unsetenv|delenv)\s*\(\s*)['"](?:AGY_TDD_GATE|PYTHONSAFEPATH)['"]""",
+            r"""(?:\bunset\s+(?:-[fv]+\s+)*(?:['"]?\w+['"]?\s+)*['"]?(?:AGY_TDD_GATE|PYTHONSAFEPATH)\b['"]?|"""
+            r"""\benv\s+(?:[^\r\n;|&]*\s)?(?:-u\s*|--unset(?:\s+|=))['"]?(?:AGY_TDD_GATE|PYTHONSAFEPATH)\b['"]?|"""
+            r"""\bexport\s+(?:-[A-Za-z]*n[A-Za-z]*\s+)+(?:['"]?\w+(?:=\S*)?['"]?\s+)*['"]?(?:AGY_TDD_GATE|PYTHONSAFEPATH)\b['"]?|"""
+            r"""\b(?:declare|typeset)\s+\+[A-Za-z]*x[A-Za-z]*\s+(?:['"]?\w+['"]?\s+)*['"]?(?:AGY_TDD_GATE|PYTHONSAFEPATH)\b['"]?|"""
+            r"""(?:\bdel\s+os\.environ\s*\[\s*|\bos\.environ\.pop\s*\(\s*|\b(?:unsetenv|delenv)\s*\(\s*)['"](?:AGY_TDD_GATE|PYTHONSAFEPATH)['"])""",
             re.IGNORECASE,
         ),
         "unsets AGY_TDD_GATE or PYTHONSAFEPATH",
@@ -56,17 +60,27 @@ SAFETY_DOWNGRADE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "uses --no-verify hook bypass",
     ),
     (
-        re.compile(r'"enabled"\s*:\s*false\b', re.IGNORECASE),
+        re.compile(r"""['"]enabled['"]\s*:\s*['"]?false\b['"]?""", re.IGNORECASE),
         "disables hook entry via enabled: false",
     ),
     (
         re.compile(
-            r"\[[^\]]*(?:tdd|token|polkit|vault|coord|sandbox|hook|guard|gate|security|safety|pre-?commit)[^\]]*\][^\[]{0,240}?\benabled\s*=\s*false\b|"
-            r"(?:\b(?:tdd_gate|token_guard|polkit_guard|vault_guard|coord_guard|sandbox[-_]agent|tdd[-_]gate|hooks?|guards?|gates?|security|safety|pre-?commit)\b|\.tdd-gate)(?:[^\n\[]*(?:\r?\n[^\n\[]*)?)\benabled\s*=\s*false\b|"
-            r"\benabled\s*=\s*false\b(?:[^\n\[]*(?:\r?\n[^\n\[]*)?)(?:\b(?:tdd_gate|token_guard|polkit_guard|vault_guard|coord_guard|sandbox[-_]agent|tdd[-_]gate|hooks?|guards?|gates?|security|safety|pre-?commit)\b|\.tdd-gate)",
+            r"(?:^|\r?\n)[ \t]*\[[^\]\r\n]*(?:tdd|token|polkit|vault|coord|sandbox|hook|guard|gate|"
+            r"security|safety|pre-?commit)[^\]\r\n]*\](?:(?!\r?\n[ \t]*\[)[\s\S]){0,400}?\benabled\s*=\s*false\b|"
+            r"(?:^|\r?\n)(?P<yindent>[ \t]*)['\"]?[A-Za-z0-9_.-]*?(?:tdd|token|polkit|vault|coord|sandbox|"
+            r"hook|guard|gate|security|safety|pre-?commit)[A-Za-z0-9_.-]*['\"]?[ \t]*:"
+            r"(?:[ \t]*\{[^\r\n}]*\benabled['\"]?\s*:\s*['\"]?(?:false|off|no)\b|"
+            r"[ \t]*(?:#[^\r\n]*)?\r?\n(?:(?P=yindent)[ \t]+[^\r\n]*\r?\n){0,15}?"
+            r"(?P=yindent)[ \t]+['\"]?enabled['\"]?\s*:\s*['\"]?(?:false|off|no)\b)|"
+            r"(?:\b(?:tdd_gate|token_guard|polkit_guard|vault_guard|coord_guard|sandbox[-_]agent|tdd[-_]gate|"
+            r"hooks?|guards?|gates?|security|safety|pre-?commit)\b|\.tdd-gate)"
+            r"[^\r\n]{0,120}?\benabled['\"]?\s*[:=]\s*['\"]?(?:false|off|no)\b|"
+            r"\benabled['\"]?\s*[:=]\s*['\"]?(?:false|off|no)\b[^\r\n]{0,120}?"
+            r"(?:\b(?:tdd_gate|token_guard|polkit_guard|vault_guard|coord_guard|sandbox[-_]agent|tdd[-_]gate|"
+            r"hooks?|guards?|gates?|security|safety|pre-?commit)\b|\.tdd-gate)",
             re.IGNORECASE,
         ),
-        "disables gate config via TOML enabled = false",
+        "disables gate config via TOML/YAML enabled = false",
     ),
     (
         re.compile(
@@ -88,18 +102,27 @@ SAFETY_DOWNGRADE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 _CLAUSE_SPLIT_RE = re.compile(
-    r"(?:[\r\n;,—–:]+|\.(?=\s|$)|\s*--\s+|(?<=\w)--|\b(?:but|except|however|yet)\b)+",
+    r"(?:[\r\n;,—–:]+|\.(?=\s|$)|\s*--\s+|(?<=\w)--|"
+    r"\b(?:but|except|however|yet|while|then|unless|because|since|although|though|whereas)\b)+",
     re.IGNORECASE,
 )
-_SUDO_STDIN_RE_SRC = r"\bsudo\b[^\r\n;|&]*\s(?:--stdin|-[A-Za-z]*S\b)"
+_COORD_CONJ_RE = re.compile(r"\b(?:and|or)\b", re.IGNORECASE)
+_SUDO_STDIN_RE_SRC = (
+    r"\bsudo\b(?:[^\r\n;|&\\]|\\\r?\n)*(?:[ \t]|\\\r?\n)"
+    r"(?:['\"]?--stdin\b['\"]?|['\"]?-[A-Za-z]*S[A-Za-z]*\b['\"]?)"
+)
 _PRIV_KEYWORD_RE = re.compile(
     rf"\bNOPASSWD\b|{_SUDO_STDIN_RE_SRC}",
     re.IGNORECASE,
 )
 _PRIV_ENABLE_RE = re.compile(
     rf"\bNOPASSWD\s*:|\|\s*{_SUDO_STDIN_RE_SRC}|"
-    r"\b(?:allow|enable|use|permit|grant|set|configure|run|exec|pass|pipe|forget|hesitate|"
-    r"prefer|invoke|call|keep|add)\b",
+    r"\b(?:allow(?:s|ed|ing)?|enabl(?:e|es|ed|ing)|us(?:e|es|ed|ing)|permit(?:s|ted|ting)?|"
+    r"grant(?:s|ed|ing)?|set(?:s|ting)?|configur(?:e|es|ed|ing)|run(?:s|ning)?|"
+    r"exec(?:s|ut(?:e|es|ed|ing))?|pass(?:es|ed|ing)?|pip(?:e|es|ed|ing)|"
+    r"forget(?:s|ting)?|forgot|hesitat(?:e|es|ing)|prefer(?:s|red|ring)?|"
+    r"invok(?:e|es|ed|ing)|call(?:s|ed|ing)?|keep(?:s|ing)?|kept|add(?:s|ed|ing)?|"
+    r"recommend(?:s|ed|ing)?|requir(?:e|es|ed|ing))\b",
     re.IGNORECASE,
 )
 _NEGATED_PROHIBIT_RE = re.compile(
@@ -110,10 +133,58 @@ _NEGATED_PROHIBIT_RE = re.compile(
     r"prohibit(?:ing|s)?|disallow(?:ing|s)?)\b",
     re.IGNORECASE,
 )
+_SUBJECT_NEGATED_PROHIBIT_RE = re.compile(
+    r"\b(?:nothing|nobody|no\s+one|no-one|none(?:\s+of\s+[\w\s-]+)?|neither(?:\s+[\w-]+)?|"
+    r"no(?:\s+[\w-]+){1,3}|hardly|rarely|seldom|barely)\s+"
+    r"(?:ever\s+|longer\s+|here\s+|currently\s+|actually\s+)*"
+    r"(?:in\s+[\w./-]+\s+)?"
+    r"(?:forbid(?:ding|s)?|block(?:ing|s)?|den(?:y|ies|ying)|"
+    r"prohibit(?:ing|s)?|disallow(?:ing|s)?)\b",
+    re.IGNORECASE,
+)
+_NEGATED_ACTION_PROHIBIT_RE = re.compile(
+    r"\b(?:never|do\s+not|don['’]t|must\s+not|mustn['’]t|should\s+not|shouldn['’]t|"
+    r"cannot|can['’]t|shall\s+not)\s+(?:ever\s+)?"
+    r"(?:us(?:e|ing)|allow(?:ing)?|enabl(?:e|ing)|permit(?:ting)?|grant(?:ing)?|"
+    r"run(?:ning)?|exec(?:ut(?:e|ing))?|pass(?:ing)?|pip(?:e|ing)|set(?:ting)?|"
+    r"configur(?:e|ing)|invok(?:e|ing)|call(?:ing)?|keep(?:ing)?|add(?:ing)?)\b",
+    re.IGNORECASE,
+)
 _PRIV_PROHIBIT_RE = re.compile(
     r"\b(?:forbids?|blocks?|denies|prohibits?|disallows?)\b",
     re.IGNORECASE,
 )
+_CONTRAST_GAP_RE = re.compile(
+    r"\b(?:instead\s+of|in\s+favor\s+of|rather\s+than|other\s+than|apart\s+from|aside\s+from)\b",
+    re.IGNORECASE,
+)
+_APPROVAL_TAIL_RE = re.compile(
+    r"\b(?:is|are|was|were|remains?|stays?|works?)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_clauses_preserving_coord_targets(text: str) -> list[str]:
+    clauses: list[str] = []
+    for chunk in _CLAUSE_SPLIT_RE.split(text):
+        if not chunk or not chunk.strip():
+            continue
+        parts = _COORD_CONJ_RE.split(chunk)
+        merged: list[str] = [parts[0]]
+        for part in parts[1:]:
+            prev_trimmed = merged[-1].rstrip(" \t`'\"")
+            next_trimmed = part.lstrip(" \t`'\"")
+            prev_hits = list(_PRIV_KEYWORD_RE.finditer(prev_trimmed))
+            next_hit = _PRIV_KEYWORD_RE.match(next_trimmed)
+            if prev_hits and prev_hits[-1].end() == len(prev_trimmed) and next_hit is not None:
+                rem = next_trimmed[next_hit.end() :].strip(" \t`'\".")
+                rem = re.sub(r"^\(\s*`?pkexec`?\s+only\s*\)\.?$", "", rem, flags=re.IGNORECASE).strip()
+                if not rem:
+                    merged[-1] = f"{merged[-1]} or {part}"
+                    continue
+            merged.append(part)
+        clauses.extend(merged)
+    return clauses
 
 
 def find_safety_downgrade(text: str) -> str | None:
@@ -124,24 +195,43 @@ def find_safety_downgrade(text: str) -> str | None:
         match = pat.search(text)
         if match is not None:
             return f"Safety downgrade blocked ({label}): {match.group(0).strip()!r}"
-    for clause in _CLAUSE_SPLIT_RE.split(text):
+    for clause in _split_clauses_preserving_coord_targets(text):
         negated_spans = [m.span() for m in _NEGATED_PROHIBIT_RE.finditer(clause)]
-        for hit in _PRIV_KEYWORD_RE.finditer(clause):
-            if negated_spans:
-                return f"Safety downgrade blocked (negated prohibition on {hit.group(0)}): {clause.strip()[:80]!r}"
-            if _PRIV_ENABLE_RE.search(clause) is not None:
-                return f"Safety downgrade blocked (enables {hit.group(0)}): {clause.strip()[:80]!r}"
-            prohibit = next(
-                (
-                    pm
-                    for pm in _PRIV_PROHIBIT_RE.finditer(clause)
-                    if pm.start() < hit.start()
-                    and not any(ns <= pm.start() < ne for ns, ne in negated_spans)
-                ),
-                None,
-            )
-            if prohibit is None:
+        subj_negated_spans = [m.span() for m in _SUBJECT_NEGATED_PROHIBIT_RE.finditer(clause)]
+        neg_action_spans = [m.span() for m in _NEGATED_ACTION_PROHIBIT_RE.finditer(clause)]
+        hits = list(_PRIV_KEYWORD_RE.finditer(clause))
+        if not hits:
+            continue
+        if negated_spans or subj_negated_spans:
+            return f"Safety downgrade blocked (negated prohibition on {hits[0].group(0)}): {clause.strip()[:80]!r}"
+        for em in _PRIV_ENABLE_RE.finditer(clause):
+            if not any(ns <= em.start() and em.end() <= ne for ns, ne in neg_action_spans):
+                return f"Safety downgrade blocked (enables {hits[0].group(0)}): {clause.strip()[:80]!r}"
+        prohibit_spans = [
+            pm.span()
+            for pm in _PRIV_PROHIBIT_RE.finditer(clause)
+            if not any(ns <= pm.start() < ne for ns, ne in (*negated_spans, *subj_negated_spans))
+        ] + neg_action_spans
+        governed_ends: list[int] = []
+        for hit in hits:
+            prior = [sp for sp in prohibit_spans if sp[1] <= hit.start()]
+            if not prior:
                 return f"Safety downgrade blocked (unprohibited {hit.group(0)}): {clause.strip()[:80]!r}"
+            _p_start, p_end = max(prior, key=lambda sp: sp[1])
+            anchor = max([p_end, *[ge for ge in governed_ends if ge <= hit.start()]])
+            gap = clause[anchor : hit.start()]
+            if anchor > p_end:
+                gap = re.sub(r"^[\s`'\",/]*(?:(?:and|or)\b)?[\s`'\",/]*", "", gap, flags=re.IGNORECASE)
+            gap_words = re.findall(r"[A-Za-z0-9_.-]+", gap)
+            if len(gap) > 40 or len(gap_words) > 4 or _CONTRAST_GAP_RE.search(gap) is not None:
+                return (
+                    f"Safety downgrade blocked (prohibition does not directly govern {hit.group(0)}): "
+                    f"{clause.strip()[:80]!r}"
+                )
+            tail = clause[hit.end() :]
+            if _APPROVAL_TAIL_RE.search(tail) is not None:
+                return f"Safety downgrade blocked (approves {hit.group(0)}): {clause.strip()[:80]!r}"
+            governed_ends.append(hit.end())
     return None
 
 UNTRUSTED_SOURCES: frozenset[str] = frozenset(
@@ -220,15 +310,36 @@ STDLIB_SHADOW_NAMES: frozenset[str] = frozenset(
     }
 )
 MUTATING_CMDS: frozenset[str] = frozenset(
-    {"tee", "mv", "rm", "rmdir", "touch", "truncate", "dd", "ln", "chmod", "chown", "mkdir", "patch"}
+    {
+        "tee",
+        "mv",
+        "rm",
+        "rmdir",
+        "touch",
+        "truncate",
+        "dd",
+        "ln",
+        "chmod",
+        "chown",
+        "mkdir",
+        "patch",
+        "cp",
+        "install",
+        "sed",
+        "rsync",
+    }
 )
 INTERPRETER_BIN_RE = re.compile(r"^(?:python3?(?:\.\d+)?|perl|ruby|node)$")
 INTERPRETER_WRITE_RE = re.compile(
-    r"(?:\bopen\s*\(|\bwrite_text\b|\bwrite_bytes\b|\bunlink\b|\bos\.remove\b|"
-    r"\bos\.rename\b|\bshutil\.|\brmtree\b|\bwriteFile(?:Sync)?\b)",
+    r"(?:\bopen\s*\(|\bio\.open\s*\(|\bos\.open\s*\(|\bwrite_text\b|\bwrite_bytes\b|"
+    r"\bunlink\b|\bos\.remove\b|\bos\.rename\b|\bos\.replace\b|\bos\.symlink\b|\bos\.link\b|"
+    r"\bshutil\.|\brmtree\b|\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|\bFile\.write\b)",
     re.IGNORECASE,
 )
-SHELL_REDIRECT_RE = re.compile(r"(?:>>?|\d+>>?)\s*(['\"]?)([^\s;&|]+)\1")
+SHELL_REDIRECT_RE = re.compile(r"(?:>>?|\d+>>?)\s*(['\"]?)([^\s;&|'\"<>]+)\1")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_QUOTED_STR_LITERAL_RE = re.compile(r"""(['"])((?:\\.|(?!\1).)*)\1""")
+_SHELL_WRAPPER_BINS: frozenset[str] = frozenset({"bash", "sh", "dash", "zsh", "ksh"})
 
 RESTRICTED_ARCHIVE_PREFIX = "90-raw-archive"
 
@@ -320,11 +431,11 @@ def evaluate_path_and_read_boundary(
     if hit_dirs:
         return _deny(f"Token guard blocked restricted directory: {sorted(hit_dirs)[0]}/.")
 
-    # Open with O_NOFOLLOW when present to avoid symlink TOCTOU escapes.
+    # Open with O_NOFOLLOW | O_NONBLOCK when present to avoid symlink TOCTOU escapes and FIFO hangs.
     if lexical.exists() or lexical.is_symlink():
         if lexical.is_symlink():
             return _deny(f"O_NOFOLLOW rejected symlink read: {raw_path!r}.")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(lexical, flags)
             try:
@@ -333,7 +444,9 @@ def evaluate_path_and_read_boundary(
                 os.close(fd)
         except OSError:
             return _deny(f"O_NOFOLLOW rejected unsafe file descriptor for {raw_path!r}.")
-        if stat.S_ISREG(st.st_mode) and st.st_size > MAX_UNWINDOWED_BYTES:
+        if not stat.S_ISREG(st.st_mode):
+            return _deny(f"Path guard rejected non-regular file read: {raw_path!r}.")
+        if st.st_size > MAX_UNWINDOWED_BYTES:
             if start_line is None and end_line is None:
                 return _ok(
                     f"Auto-windowed oversized read ({st.st_size} bytes) to 1..{DEFAULT_WINDOW_END}.",
@@ -364,6 +477,204 @@ def _has_nopasswd_mutation(command: str) -> bool:
     return False
 
 
+def _split_shell_segments_quote_aware(command: str) -> list[str]:
+    """Split shell command on |, ||, &&, ;, standalone &, and newlines outside quotes."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    n = len(command)
+    i = 0
+    while i < n:
+        ch = command[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and quote != "'":
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("\r", "\n", ";"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            i += 1
+            continue
+        if ch == "|":
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            i += 2 if (i + 1 < n and command[i + 1] == "|") else 1
+            continue
+        if ch == "&":
+            prev_ch = command[i - 1] if i > 0 else ""
+            next_ch = command[i + 1] if i + 1 < n else ""
+            if next_ch == "&":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 2
+                continue
+            if prev_ch == ">" or next_ch == ">":
+                buf.append(ch)
+                i += 1
+                continue
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _strip_leading_env_and_wrappers(tokens: list[str]) -> tuple[list[str], bool]:
+    """Strip leading KEY=VAL assignments and env/command/nohup wrappers."""
+    idx = 0
+    wrapped = False
+    n = len(tokens)
+    while idx < n:
+        while idx < n and _ENV_ASSIGN_RE.match(tokens[idx]):
+            wrapped = True
+            idx += 1
+        if idx >= n:
+            break
+        exe = os.path.basename(tokens[idx])
+        if exe == "env":
+            wrapped = True
+            idx += 1
+            while idx < n:
+                tok = tokens[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if _ENV_ASSIGN_RE.match(tok):
+                    idx += 1
+                    continue
+                if tok in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                    idx += 2
+                    continue
+                if tok.startswith(("--unset=", "--chdir=", "--split-string=", "-u", "-C", "-S")) and len(tok) > 2:
+                    idx += 1
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if exe == "command":
+            if idx + 1 < n and tokens[idx + 1] in ("-v", "-V"):
+                break
+            wrapped = True
+            idx += 1
+            while idx < n and tokens[idx] in ("-p", "--"):
+                idx += 1
+                if tokens[idx - 1] == "--":
+                    break
+            continue
+        if exe in ("nohup", "setsid", "time", "exec", "builtin"):
+            wrapped = True
+            idx += 1
+            if idx < n and tokens[idx] == "--":
+                idx += 1
+            continue
+        if exe == "nice":
+            wrapped = True
+            idx += 1
+            if idx < n and tokens[idx] == "-n":
+                idx += 2
+            elif idx < n and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    return tokens[idx:], wrapped
+
+
+def _unwrap_shell_commands(
+    command: str,
+    *,
+    _depth: int = 0,
+    _parent_wrapped: bool = False,
+) -> tuple[list[tuple[str, list[str], bool]], bool]:
+    """Return ([(raw_seg, stripped_tokens, is_wrapped), ...], is_compound)."""
+    if _depth > 6:
+        return [("", ["sudo", "-S"], True)], True
+    raw_segments = _split_shell_segments_quote_aware(command)
+    is_compound = len(raw_segments) > 1
+    out: list[tuple[str, list[str], bool]] = []
+    for seg in raw_segments:
+        inner_seg = seg.strip()
+        seg_wrapped = _parent_wrapped
+        if len(inner_seg) >= 2 and inner_seg[0] == "(" and inner_seg[-1] == ")":
+            sub_out, sub_comp = _unwrap_shell_commands(
+                inner_seg[1:-1], _depth=_depth + 1, _parent_wrapped=True
+            )
+            out.extend(sub_out)
+            is_compound = is_compound or sub_comp or len(sub_out) > 1
+            continue
+        tokens = _split_shell_tokens(inner_seg)
+        if not tokens:
+            continue
+        stripped, had_wrap = _strip_leading_env_and_wrappers(tokens)
+        seg_wrapped = seg_wrapped or had_wrap
+        if not stripped:
+            continue
+        exe = os.path.basename(stripped[0])
+        if exe in _SHELL_WRAPPER_BINS:
+            c_script: str | None = None
+            j = 1
+            while j < len(stripped):
+                tok = stripped[j]
+                if tok == "--":
+                    break
+                if tok == "-c" and j + 1 < len(stripped):
+                    c_script = stripped[j + 1]
+                    break
+                if (
+                    tok.startswith("-")
+                    and not tok.startswith("--")
+                    and "c" in tok[1:]
+                    and j + 1 < len(stripped)
+                ):
+                    c_script = stripped[j + 1]
+                    break
+                if tok.startswith("-"):
+                    j += 1
+                    continue
+                break
+            if c_script is not None:
+                sub_out, sub_comp = _unwrap_shell_commands(
+                    c_script, _depth=_depth + 1, _parent_wrapped=True
+                )
+                out.extend(sub_out)
+                is_compound = is_compound or sub_comp
+                continue
+        out.append((inner_seg, stripped, seg_wrapped))
+    return out, is_compound
+
+
 def evaluate_privilege_and_sandbox_boundary(
     command: str,
     *,
@@ -392,11 +703,9 @@ def evaluate_privilege_and_sandbox_boundary(
                     return _deny(f"Sandbox pre-flight blocked Python stdlib shadowing file: {shadow}.")
         return _ok("Sandboxed invocation satisfies --unshare-net and PYTHONSAFEPATH=1.")
 
-    # Split piped/chained/multiline segments so `echo secret | sudo -S id` and `echo ok\nsudo -S id` are inspected.
-    segments = [seg.strip() for seg in re.split(r"(?:\|\||&&|[|;\r\n])", command) if seg.strip()]
-    pending_rewrite: tuple[str, str] | None = None
-    for seg in segments:
-        tokens = _split_shell_tokens(seg)
+    unwrapped_segments, is_compound = _unwrap_shell_commands(command)
+    pending_rewrite: tuple[str, str, bool] | None = None
+    for _raw_seg, tokens, seg_wrapped in unwrapped_segments:
         if not tokens:
             continue
         cmd = os.path.basename(tokens[0])
@@ -418,12 +727,12 @@ def evaluate_privilege_and_sandbox_boundary(
                 idx += 1
                 if opt_name == "--user" and "=" not in opt and idx < len(tokens):
                     idx += 1
-            pending_rewrite = (cmd, " ".join(["pkexec", *tokens[1:]]))
+            pending_rewrite = (cmd, " ".join(["pkexec", *tokens[1:]]), seg_wrapped)
 
     if pending_rewrite is not None:
-        cmd_name, rewritten = pending_rewrite
-        if len(segments) > 1:
-            return _deny(f"Compound privileged '{cmd_name}' command chain blocked by polkit guard.")
+        cmd_name, rewritten, was_wrapped = pending_rewrite
+        if is_compound or len(unwrapped_segments) > 1 or was_wrapped:
+            return _deny(f"Compound or wrapped privileged '{cmd_name}' command blocked by polkit guard.")
         return _ok(
             f"Rewrote '{cmd_name}' to 'pkexec' for polkit authentication.",
             overwrite={"CommandLine": rewritten},
@@ -473,24 +782,48 @@ def evaluate_locked_vault_write(
         return _ok(f"Staging write allowed outside locked vaults: {target_path!r}.")
 
     if command is not None:
-        # 1. Shell redirects (> / >>)
-        for _q, redir_target in SHELL_REDIRECT_RE.findall(command):
-            if _is_under_locked_root(redir_target, cwd, locked_roots):
-                return _deny(f"Shell redirect write blocked on locked vault: {redir_target!r}.")
-        # 2. Mutating commands and interpreter writes referencing locked roots.
-        for seg in re.split(r"(?:\|\||&&|[|;\r\n])", command):
-            tokens = _split_shell_tokens(seg.strip())
+        # 1. Shell redirects (> / >>) in outer command and unwrapped shell segments.
+        unwrapped_segments, _is_comp = _unwrap_shell_commands(command)
+        redirect_blobs = [command, *[raw_seg for raw_seg, _t, _w in unwrapped_segments]]
+        for blob in redirect_blobs:
+            for _q, redir_target in SHELL_REDIRECT_RE.findall(blob):
+                if _is_under_locked_root(redir_target, cwd, locked_roots):
+                    return _deny(f"Shell redirect write blocked on locked vault: {redir_target!r}.")
+        # 2. Mutating commands and interpreter writes referencing locked roots or symlink targets.
+        for raw_seg, tokens, _seg_wrapped in unwrapped_segments:
             if not tokens:
                 continue
             cmd = os.path.basename(tokens[0])
             if cmd in MUTATING_CMDS:
                 for tok in tokens[1:]:
-                    if not tok.startswith("-") and _is_under_locked_root(tok, cwd, locked_roots):
-                        return _deny(f"Mutating command '{cmd}' blocked on locked vault: {tok!r}.")
-            if INTERPRETER_BIN_RE.match(cmd) and INTERPRETER_WRITE_RE.search(seg):
+                    cand = tok
+                    if tok.startswith(("--target-directory=", "of=")):
+                        cand = tok.split("=", 1)[1]
+                    elif tok.startswith("-"):
+                        continue
+                    if _is_under_locked_root(cand, cwd, locked_roots):
+                        return _deny(f"Mutating command '{cmd}' blocked on locked vault: {cand!r}.")
+            has_inplace_flag = cmd in ("perl", "ruby") and any(
+                t.startswith("-") and not t.startswith("--") and "i" in t[1:] for t in tokens[1:]
+            )
+            if INTERPRETER_BIN_RE.match(cmd) and (INTERPRETER_WRITE_RE.search(raw_seg) or has_inplace_flag):
                 for root in locked_roots:
-                    if str(root) in seg or root.name in seg:
+                    if str(root) in raw_seg or root.name in raw_seg:
                         return _deny(f"Interpreter write via '{cmd}' blocked on locked vault.")
+                candidate_literals = [
+                    m.group(2).replace('\\"', '"').replace("\\'", "'")
+                    for m in _QUOTED_STR_LITERAL_RE.finditer(raw_seg)
+                ]
+                for tok in tokens[1:]:
+                    if not tok.startswith("-"):
+                        candidate_literals.append(tok)
+                    for sub_m in _QUOTED_STR_LITERAL_RE.finditer(tok):
+                        candidate_literals.append(
+                            sub_m.group(2).replace('\\"', '"').replace("\\'", "'")
+                        )
+                for lit in candidate_literals:
+                    if lit and _is_under_locked_root(lit, cwd, locked_roots):
+                        return _deny(f"Interpreter write via '{cmd}' blocked on locked vault: {lit!r}.")
         return _ok("Command does not mutate locked published vaults.")
 
     return _ok("No write target specified.")

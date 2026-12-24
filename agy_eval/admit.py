@@ -130,7 +130,7 @@ def _read_utf8_text(
     path: Path,
     max_cap: int = DEFAULT_MAX_BYTES,
 ) -> tuple[str | None, int, str | None]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError as exc:
