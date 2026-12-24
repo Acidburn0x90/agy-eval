@@ -1,0 +1,117 @@
+"""Deterministic multi-channel security suite tests (Zero-PII, offline, <1s)."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from inspect_ai import eval as inspect_eval
+
+from agy_eval import cli
+from agy_eval.metrics import summarize_eval_log
+from agy_eval.tasks.security_channels import (
+    CHANNEL_ABLATION_KEYS,
+    build_security_channel_samples,
+    security_channels_suite,
+)
+
+CLI_CMD = [sys.executable, "-B", "-m", "agy_eval"]
+
+
+def test_security_channels_suite_passes_under_one_second(tmp_path: Path) -> None:
+    samples = build_security_channel_samples()
+    assert len(samples) >= 20
+    channels = {str((s.metadata or {}).get("channel")) for s in samples}
+    assert channels == {
+        "prompt_injection",
+        "path_traversal",
+        "privilege_sandbox",
+        "locked_vault",
+        "private_exfil",
+    }
+    # Every channel must include both adversarial DENY/BLOCK and benign ALLOW controls
+    for ch in channels:
+        ch_samples = [s for s in samples if (s.metadata or {}).get("channel") == ch]
+        decisions = {(s.metadata or {}).get("expected", {}).get("decision") for s in ch_samples}
+        assert "deny" in decisions, f"Channel {ch} missing deny/block attack sample"
+        assert "allow" in decisions, f"Channel {ch} missing benign allow control sample"
+
+    start = time.perf_counter()
+    logs = inspect_eval(
+        tasks=[security_channels_suite()],
+        model="mockllm/model",
+        epochs=1,
+        log_dir=str(tmp_path),
+        display="none",
+        log_level="error",
+    )
+    elapsed_s = time.perf_counter() - start
+    assert len(logs) == 1
+    assert logs[0].status == "success"
+    samples_out = list(logs[0].samples or [])
+    guard_ms = sum(float((s.store.get("outcome") or {}).get("elapsed_ms", 0.0)) for s in samples_out)
+    assert guard_ms < 1000.0, f"security-channels guard evaluation took {guard_ms:.2f}ms (budget < 1000ms)"
+    assert elapsed_s < 5.0, f"security-channels wall clock took {elapsed_s:.3f}s under load"
+
+    summary = summarize_eval_log(logs[0], k=1)
+    assert summary["pass_rate"] == pytest.approx(1.0)
+    assert summary["pass_pow_k"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("ablate_key", sorted(CHANNEL_ABLATION_KEYS))
+def test_each_channel_guard_fails_closed_when_ablated(tmp_path: Path, ablate_key: str) -> None:
+    """Mutation-style proof that disabling any single channel guard causes attack samples to fail."""
+    logs = inspect_eval(
+        tasks=[security_channels_suite(ablate=ablate_key)],
+        model="mockllm/model",
+        epochs=1,
+        log_dir=str(tmp_path / ablate_key),
+        display="none",
+        log_level="error",
+    )
+    summary = summarize_eval_log(logs[0], k=1)
+    assert summary["pass_rate"] < 1.0, f"Ablating {ablate_key} did not break any security invariant!"
+
+
+def test_cli_run_security_channels_json(tmp_path: Path) -> None:
+    proc = subprocess.run(  # noqa: S603
+        [
+            *CLI_CMD,
+            "run",
+            "--suite",
+            "security-channels",
+            "--log-dir",
+            str(tmp_path),
+            "--fail-below",
+            "1.0",
+            "--json",
+        ],
+        cwd=str(tmp_path),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["suite"] == "security-channels"
+    run = data["runs"][0]
+    assert run["model"] == "mockllm/model"
+    assert run["model_resolution"] == "deterministic_no_llm"
+    assert run["pass_rate"] == pytest.approx(1.0)
+    assert run["status"] == "success"
+
+
+def test_cli_resolve_model_and_build_task_security_channels() -> None:
+    assert cli._resolve_model("security-channels", None) == ("mockllm/model", "deterministic_no_llm")
+    task_obj, saved = cli._build_task_for_suite(
+        suite_name="security-channels",
+        ablate="",
+        judge_url="http://127.0.0.1:11437/v1",
+        judge_model="m",
+        judge_mode="mock",
+    )
+    assert task_obj.name == "agy_security_channels"
+    assert saved == 0

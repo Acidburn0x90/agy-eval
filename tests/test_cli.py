@@ -24,7 +24,7 @@ def test_cli_list_json(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
     suite_names = {s["name"] for s in data["suites"]}
-    assert suite_names == {"regression", "capability"}
+    assert suite_names == {"regression", "security-channels", "capability"}
     assert "token-budget-guard" in data["ablatable"]["hooks"]
 
 

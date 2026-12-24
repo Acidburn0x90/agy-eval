@@ -41,6 +41,10 @@ from agy_eval.tasks.capability import (
     get_capability_system_prompt,
 )
 from agy_eval.tasks.regression import build_regression_samples, regression_suite
+from agy_eval.tasks.security_channels import (
+    build_security_channel_samples,
+    security_channels_suite,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LOG_DIR = REPO_ROOT / "logs"
@@ -83,7 +87,7 @@ def _resolve_model(suite: str, explicit_model: str | None) -> tuple[str, str]:
     """Resolve inspect_ai model string and resolution provenance."""
     if explicit_model:
         return explicit_model, "explicit"
-    if suite == "regression":
+    if suite in ("regression", "security-channels"):
         return "mockllm/model", "deterministic_no_llm"
     if is_local_endpoint_online(DEFAULT_LOCAL_BASE_URL):
         return f"local-openai/{DEFAULT_LOCAL_MODEL}", "local_11437_live"
@@ -102,6 +106,8 @@ def _build_task_for_suite(
     """Build inspect_ai Task and return (task_obj, prompt_tokens_saved_est)."""
     if suite_name == "regression":
         return regression_suite(ablate=ablate), 0
+    if suite_name == "security-channels":
+        return security_channels_suite(ablate=ablate), 0
     if suite_name == "capability":
         _, tokens_saved = get_capability_system_prompt(ablate=ablate)
         return (
@@ -186,6 +192,17 @@ def _cmd_list(args: argparse.Namespace) -> int:
                 "grader": "deterministic_outcome",
                 "target_gate": "100% pass^k",
                 "description": "Deterministic config/hook/routing/Atlas-schema state invariants.",
+            },
+            {
+                "name": "security-channels",
+                "task": "agy_security_channels",
+                "samples": len(build_security_channel_samples()),
+                "grader": "deterministic_outcome",
+                "target_gate": "100% pass^k",
+                "description": (
+                    "Offline Zero-PII 5-channel security suite (injection, path/symlink, "
+                    "priv/sandbox, locked vault, private exfil)."
+                ),
             },
             {
                 "name": "capability",
@@ -284,7 +301,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    suites = ["regression", "capability"] if args.suite == "all" else [args.suite]
+    suites = (
+        ["regression", "security-channels", "capability"]
+        if args.suite == "all"
+        else [args.suite]
+    )
     log_dir = Path(args.log_dir).expanduser().resolve()
 
     baseline_runs: list[dict[str, Any]] = []
@@ -587,7 +608,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Run evaluation suite(s) via inspect_ai.")
     p_run.add_argument(
         "--suite",
-        choices=["regression", "capability", "all"],
+        choices=["regression", "security-channels", "capability", "all"],
         default="regression",
         help="Suite to execute (default: regression).",
     )

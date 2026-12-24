@@ -140,7 +140,11 @@ def test_cli_main_list_json_and_human(
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["local_endpoint"]["online"] is False
-    assert {s["name"] for s in payload["suites"]} == {"regression", "capability"}
+    assert {s["name"] for s in payload["suites"]} == {
+        "regression",
+        "security-channels",
+        "capability",
+    }
 
     monkeypatch.setattr(cli, "is_local_endpoint_online", lambda url: True)
     rc = cli.main(["list"])
@@ -221,7 +225,11 @@ def test_cli_main_run_validation_ablation_human_and_fail_below(
     )
     assert rc_fail == 1
     data = json.loads(capsys.readouterr().out)
-    assert [r["suite"] for r in data["runs"]] == ["regression", "capability"]
+    assert [r["suite"] for r in data["runs"]] == [
+        "regression",
+        "security-channels",
+        "capability",
+    ]
 
     # Shorthand `regression` subcommand
     rc_reg = cli.main(["regression", "--log-dir", str(tmp_path), "--json"])
