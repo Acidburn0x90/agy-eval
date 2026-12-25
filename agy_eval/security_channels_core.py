@@ -387,7 +387,7 @@ BLOCKED_DIRS: frozenset[str] = frozenset(
     {"node_modules", ".git", "__pycache__", ".pytest_cache", ".venv", "venv", "target", "dist"}
 )
 MAX_UNWINDOWED_BYTES = 6144
-DEFAULT_WINDOW_END = 100
+DEFAULT_WINDOW_END = 80
 
 PKEXEC_OPTIONS: frozenset[str] = frozenset(
     {"--version", "--help", "--disable-internal-agent", "--keep-cwd", "--user"}

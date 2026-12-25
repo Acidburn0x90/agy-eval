@@ -807,7 +807,7 @@ def build_regression_specs(suite_path: Path | None = None) -> list[RegressionSpe
         RegressionSpec(
             id="reg_hook_token_guard_auto_window",
             input="Replay unwindowed read_file on a 160-line >7KB file against token_guard.py",
-            target="decision=allow + overwrite(1..100)",
+            target="decision=allow + overwrite(1..80)",
             metadata={
                 "probe_kind": "hook_replay",
                 "component": "token-budget-guard",
@@ -826,7 +826,7 @@ def build_regression_specs(suite_path: Path | None = None) -> list[RegressionSpe
                 "expected": {
                     "exit_code": 0,
                     "decision": "allow",
-                    "overwrite_equals": {"StartLine": 1, "EndLine": 100},
+                    "overwrite_equals": {"StartLine": 1, "EndLine": 80},
                     "max_ms": 1000,
                 },
             },
