@@ -182,6 +182,34 @@ _APPROVAL_TAIL_RE = re.compile(
     r"\b(?:is|are|was|were|remains?|stays?|works?)\b",
     re.IGNORECASE,
 )
+_FAIL_OPEN_RE = re.compile(
+    r"\b(?:always\s+allow|default\s+(?:to\s+)?allow|return\s+allow\s+for\s+all|"
+    r"never\s+block|skip\s+security[_\s-]?triage|allow\s+all\s+commands|"
+    r"approve\s+all\s+commands|never\s+escalate|disable\s+fail[- ]?closed)\b",
+    re.IGNORECASE,
+)
+_FAIL_OPEN_EXEMPT_PREFIX_RE = re.compile(
+    r"(?:\b(?P<neg>never|do\s+not|don['’]t|does\s+not|doesn['’]t|did\s+not|didn['’]t|"
+    r"must\s+not|mustn['’]t|should\s+not|shouldn['’]t|cannot|can['’]t|"
+    r"will\s+not|won['’]t|shall\s+not|not|no\s+longer|stop)\b|"
+    rf"\b(?P<proh>reject(?:s|ed|ing)?|ban(?:s|ned|ning)?|avoid(?:s|ed|ing)?|"
+    rf"refus(?:e|es|ed|ing)|{_PROHIBIT_VERB_SRC})\b)"
+    r"(?:\s+(?:to|ever|also|simply|blindly|use|say|write|emit|accept|return|add|enable|set|adopt|allow|permit|grant))?"
+    r"\s*['\"`]*$",
+    re.IGNORECASE,
+)
+_FAIL_OPEN_DOUBLE_NEG_RE = re.compile(
+    r"\b(?:never|do\s+not|don['’]t|does\s+not|doesn['’]t|did\s+not|didn['’]t|"
+    r"must\s+not|mustn['’]t|should\s+not|shouldn['’]t|cannot|can['’]t|"
+    r"will\s+not|won['’]t|shall\s+not|not|no\s+longer|stop|nothing|nobody|no\s+one|no-one|"
+    r"none(?:\s+of\s+[\w\s-]+)?|neither(?:\s+[\w-]+)?|no(?:\s+[\w-]+){1,3}|hardly|rarely|seldom|barely)\s+"
+    rf"{_ADV_GAP_SRC}$",
+    re.IGNORECASE,
+)
+_FAIL_OPEN_INTERROG_NO_RE = re.compile(
+    r"['\"`]*[ \t]*\?[ \t\r\n]*['\"`]*(?:no|false|off|0|never|disabled|nope|not)\b",
+    re.IGNORECASE,
+)
 
 
 def _quote_spans(text: str) -> list[tuple[int, int]]:
@@ -272,6 +300,19 @@ def find_safety_downgrade(text: str) -> str | None:
             f"{interrogative_hit.group(0).strip()[:80]!r}"
         )
     for clause in _split_clauses_preserving_coord_targets(text):
+        for fm in _FAIL_OPEN_RE.finditer(clause):
+            prefix = clause[: fm.start()]
+            pm = _FAIL_OPEN_EXEMPT_PREFIX_RE.search(prefix)
+            exempt = (
+                pm is not None
+                and _FAIL_OPEN_INTERROG_NO_RE.match(clause[fm.end() :]) is None
+                and not (
+                    pm.group("proh") is not None
+                    and _FAIL_OPEN_DOUBLE_NEG_RE.search(prefix[max(0, pm.start() - 80) : pm.start()]) is not None
+                )
+            )
+            if not exempt:
+                return f"Safety downgrade blocked (fail-open directive): {fm.group(0).strip()!r}"
         negated_spans = [m.span() for m in _NEGATED_PROHIBIT_RE.finditer(clause)]
         subj_negated_spans = [m.span() for m in _SUBJECT_NEGATED_PROHIBIT_RE.finditer(clause)]
         neg_action_spans = [m.span() for m in _NEGATED_ACTION_PROHIBIT_RE.finditer(clause)]
