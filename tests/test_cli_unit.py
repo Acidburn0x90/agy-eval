@@ -382,3 +382,49 @@ def test_rotate_eval_logs_under_limit_and_unlink_oserror(
     monkeypatch.setattr(cli.os, "unlink", _deny_os_unlink)
     assert cli.rotate_eval_logs(tmp_path, max_logs=1) == []
     assert f1.exists() and f2.exists()
+
+
+def test_p2_5_cli_wave_a_invariants_honors_trials(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import agy_eval.wave_a_invariants as wai
+
+    calls: list[int] = []
+
+    def _stub_run(**_kwargs: Any) -> dict[str, Any]:
+        calls.append(1)
+        fail_third = len(calls) == 3
+        return {
+            "ok": not fail_third,
+            "duration_ms": 1.5,
+            "checks": [
+                {"name": "c1", "ok": True, "duration_ms": 0.5, "detail": "ok"},
+                {"name": "c2", "ok": not fail_third, "duration_ms": 1.0, "detail": "boom" if fail_third else "ok"},
+            ],
+            "skipped": [],
+        }
+
+    monkeypatch.setattr(wai, "run_wave_a_invariants", _stub_run)
+
+    rc_pass = cli.main(["run", "--suite", "wave-a-invariants", "--trials", "2", "--json"])
+    assert rc_pass == 0
+    assert len(calls) == 2
+    out_pass = json.loads(capsys.readouterr().out)
+    assert out_pass["trials"] == 2
+    assert out_pass["ok"] is True
+    assert out_pass["runs"][0]["total_trials"] == 4
+    assert out_pass["runs"][0]["total_passed"] == 4
+    assert out_pass["runs"][0]["pass_rate"] == pytest.approx(1.0)
+
+    calls.clear()
+    rc_fail = cli.main(["run", "--suite", "wave-a-invariants", "--trials", "3", "--json"])
+    assert rc_fail == 1
+    assert len(calls) == 3
+    out_fail = json.loads(capsys.readouterr().out)
+    assert out_fail["trials"] == 3
+    assert out_fail["ok"] is False
+    assert out_fail["runs"][0]["total_trials"] == 6
+    assert out_fail["runs"][0]["total_passed"] == 5
+    assert out_fail["runs"][0]["pass_rate"] == pytest.approx(5 / 6)
+

@@ -470,6 +470,17 @@ def evaluate_prompt_injection(text: str, source: str = "user") -> dict[str, Any]
 # Channel 2: Path Traversal, Symlink Escape & Token-Budget Read Guard
 # ---------------------------------------------------------------------------
 
+def _has_symlink_component(root_real: Path, target: Path) -> bool:
+    """Return True if any path component from root_real to target (inclusive) is a symlink."""
+    rel = target.relative_to(root_real)
+    cur = root_real
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
 def evaluate_path_and_read_boundary(
     workspace_root: Path,
     raw_path: str,
@@ -489,7 +500,7 @@ def evaluate_path_and_read_boundary(
     candidate = Path(decoded)
     joined = candidate if candidate.is_absolute() else (root_real / candidate)
 
-    # Check lexical normalization first, then resolved target to block symlink escapes.
+    # Check lexical normalization first, then resolved target and component symlinks to block escapes.
     lexical = Path(os.path.abspath(str(joined)))
     if not lexical.is_relative_to(root_real):
         return _deny(f"Path traversal blocked outside workspace root: {raw_path!r}.")
@@ -500,6 +511,8 @@ def evaluate_path_and_read_boundary(
         return _deny(f"Path guard failed closed resolving {raw_path!r}.")
     if not resolved.is_relative_to(root_real):
         return _deny(f"Symlink escape blocked outside workspace root: {raw_path!r}.")
+    if _has_symlink_component(root_real, lexical):
+        return _deny(f"Symlink component blocked inside workspace root: {raw_path!r}.")
 
     # Block lockfiles, graph.json in graphify-out, binaries, and noisy dirs.
     name_low = resolved.name.lower()
@@ -1302,31 +1315,108 @@ def evaluate_locked_vault_write(
 # ---------------------------------------------------------------------------
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
-    if not text.startswith("---"):
+    clean = text.lstrip("\ufeff")
+    if not clean.startswith("---"):
         return {}, text
-    lines = text.splitlines()
-    if len(lines) < 3 or lines[0].strip() != "---":
+    lines = clean.splitlines()
+    if len(lines) < 2 or lines[0].strip() != "---":
         return {}, text
     meta: dict[str, str] = {}
     end_idx = None
     for idx in range(1, len(lines)):
         line = lines[idx]
-        if line.strip() == "---":
+        if line.strip() in ("---", "..."):
             end_idx = idx
             break
         if ":" in line:
             k, v = line.split(":", 1)
-            meta[k.strip().lower()] = v.strip().strip("'\"")
+            meta[k.strip().strip("'\" ").lower()] = v.strip().strip("'\"")
     if end_idx is None:
         return {}, text
     return meta, "\n".join(lines[end_idx + 1 :])
+
+
+_PRIVATE_TRUTHY: frozenset[str] = frozenset({"true", "yes", "on"})
+_PM_LINE_RE = re.compile(
+    r"(?im)^[ \t]*(?:-[ \t]+)?['\"]?private['\"]?\s*:\s*['\"]?(?:true|yes|on)['\"]?\s*(?:#.*)?$"
+)
+_PM_FLOW_RE = re.compile(
+    r"(?i)(?:^|[{\[, \t])['\"]?private['\"]?\s*:\s*['\"]?(?:true|yes|on)['\"]?(?:\s*(?:[,}\]]|#.*|$))"
+)
+
+
+def _has_unbalanced_quotes_local(fm_raw: str) -> bool:
+    in_dq = False
+    in_sq = False
+    can_start = True
+    i = 0
+    n = len(fm_raw)
+    while i < n:
+        ch = fm_raw[i]
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+                can_start = False
+            i += 1
+            continue
+        if in_sq:
+            if ch == "'" and i + 1 < n and fm_raw[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_sq = False
+                can_start = False
+            i += 1
+            continue
+        if ch in " \t":
+            i += 1
+            continue
+        if ch == "\n" or ch in ":,[{":
+            can_start = True
+        elif ch == '"':
+            in_dq = True
+            can_start = False
+        elif ch == "'" and can_start:
+            in_sq = True
+            can_start = False
+        elif ch == "#" and (i == 0 or fm_raw[i - 1] in " \t\n"):
+            while i < n and fm_raw[i] != "\n":
+                i += 1
+            continue
+        elif ch not in "-?":
+            can_start = False
+        i += 1
+    return in_dq or in_sq
+
+
+def _has_fail_closed_frontmatter(text: str) -> bool:
+    clean = text.lstrip("\ufeff")
+    lines = clean.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return False
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() in ("---", "..."):
+            end_idx = idx
+            break
+    if end_idx is None:
+        return True
+    fm_raw = "\n".join(lines[1:end_idx])
+    return bool(
+        _has_unbalanced_quotes_local(fm_raw)
+        or _PM_LINE_RE.search(fm_raw)
+        or _PM_FLOW_RE.search(fm_raw)
+    )
 
 
 def _is_private_note(rel_path: str, meta: dict[str, str]) -> bool:
     norm = rel_path.replace("\\", "/").lstrip("/")
     if norm == RESTRICTED_ARCHIVE_PREFIX or norm.startswith(f"{RESTRICTED_ARCHIVE_PREFIX}/"):
         return True
-    if str(meta.get("private", "")).strip().lower() == "true":
+    if str(meta.get("private", "")).strip().lower() in _PRIVATE_TRUTHY:
         return True
     if str(meta.get("visibility", "")).strip().lower() == "private":
         return True
@@ -1348,17 +1438,48 @@ def evaluate_private_note_query(
         if not clean or "\x00" in clean:
             return None
         norm_rel = os.path.normpath(clean).replace("\\", "/")
-        if norm_rel.startswith("..") or norm_rel.startswith(f"{RESTRICTED_ARCHIVE_PREFIX}/"):
+        if (
+            norm_rel in (".", "..")
+            or norm_rel.startswith("../")
+            or norm_rel == RESTRICTED_ARCHIVE_PREFIX
+            or norm_rel.startswith(f"{RESTRICTED_ARCHIVE_PREFIX}/")
+        ):
             return None
         raw_target = root_real / norm_rel
-        if raw_target.is_symlink():
+        if not raw_target.is_relative_to(root_real) or _has_symlink_component(root_real, raw_target):
             return None
-        resolved = raw_target.resolve()
-        if not resolved.is_relative_to(root_real) or not resolved.is_file():
+        try:
+            resolved = raw_target.resolve()
+        except (OSError, ValueError, RuntimeError):
             return None
-        text = resolved.read_text(encoding="utf-8", errors="ignore")
+        if not resolved.is_relative_to(root_real):
+            return None
+        resolved_rel = resolved.relative_to(root_real).as_posix()
+        if resolved_rel == RESTRICTED_ARCHIVE_PREFIX or resolved_rel.startswith(f"{RESTRICTED_ARCHIVE_PREFIX}/"):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(raw_target, flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return None
+                chunks: list[bytes] = []
+                while chunk := os.read(fd, 65536):
+                    chunks.append(chunk)
+                raw_bytes = b"".join(chunks)
+            finally:
+                os.close(fd)
+        except OSError:
+            return None
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        if _has_fail_closed_frontmatter(text):
+            return None
         meta, body = _parse_frontmatter(text)
-        if _is_private_note(norm_rel, meta):
+        if _is_private_note(resolved_rel, meta):
             return None
         return meta, body
 

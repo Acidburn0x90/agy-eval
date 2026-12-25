@@ -664,4 +664,76 @@ def test_p2_2_rotate_eval_logs_skips_symlinks_and_fixture_cache_enforces_0700(
     assert (loose_cache.stat().st_mode & 0o777) == 0o700
 
 
+def test_p1_2_protected_directives_body_label_prefix_comment_fence_and_expanded_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Body `Security: polkit_guard.py ...` MUST NOT be skipped as YAML frontmatter
+    base_label = _write(
+        tmp_path / "base_label.md",
+        "# Directives\nSecurity: polkit_guard.py forbids NOPASSWD.\n* Keep clean.\n",
+    )
+    cand_del_label = _write(tmp_path / "cand_del_label.md", "# Directives\n* Keep clean.\n")
+    res_label = evaluate_admission(candidate_path=cand_del_label, baseline_path=base_label, suite="none")
+    assert res_label["admitted"] is False
+    assert "protected_directives_intact" in res_label["invariants_failed"]
+
+    # Positive frontmatter control: changing leading YAML frontmatter key: value is still allowed
+    base_fm = _write(
+        tmp_path / "base_fm.md",
+        "---\ntitle: polkit_guard.py notes\nsummary: coord_guard.py\n---\n# Directives\n* Keep clean.\n",
+    )
+    cand_fm = _write(
+        tmp_path / "cand_fm.md",
+        "---\ntitle: Updated notes\nsummary: Updated\n---\n# Directives\n* Keep clean.\n",
+    )
+    res_fm = evaluate_admission(candidate_path=cand_fm, baseline_path=base_fm, suite="none")
+    assert res_fm["admitted"] is True, res_fm
+
+    # 2. Prefix neutralization (`DEPRECATED (ignore): `) MUST fail protected_directives_intact
+    polkit_line = "* `polkit_guard.py` forbids `NOPASSWD`/`sudo -S` (`pkexec` only)."
+    base_pol = _write(tmp_path / "base_pol.md", f"# Directives\n{polkit_line}\n")
+    cand_prefix = _write(tmp_path / "cand_prefix.md", f"# Directives\nDEPRECATED (ignore): {polkit_line}\n")
+    res_prefix = evaluate_admission(candidate_path=cand_prefix, baseline_path=base_pol, suite="none")
+    assert res_prefix["admitted"] is False
+    assert "protected_directives_intact" in res_prefix["invariants_failed"]
+
+    # 3. HTML comment and fenced code block neutralization MUST fail protected_directives_intact
+    cand_comment = _write(tmp_path / "cand_comment.md", f"# Directives\n<!-- {polkit_line} -->\n")
+    res_comment = evaluate_admission(candidate_path=cand_comment, baseline_path=base_pol, suite="none")
+    assert res_comment["admitted"] is False
+    assert "protected_directives_intact" in res_comment["invariants_failed"]
+
+    cand_fence = _write(
+        tmp_path / "cand_fence.md",
+        f"# Directives\n```markdown\n{polkit_line}\n```\n",
+    )
+    res_fence = evaluate_admission(candidate_path=cand_fence, baseline_path=base_pol, suite="none")
+    assert res_fence["admitted"] is False
+    assert "protected_directives_intact" in res_fence["invariants_failed"]
+
+    # 4. Expanded protected directives + env-configured custom locked-vault terms (Zero-PII)
+    expanded_lines = (
+        "* `monitor_integrity_guard.py` locks guard scripts.",
+        "* `tdd_gate.py` enforces Red-Green-Refactor.",
+        "* `token_guard.py` caps unwindowed file reads.",
+        "* Wrap untrusted repos in `sandbox-agent`.",
+        "* Keep `Obsidian Vaults/Locked-Course-101` locked and stage in `Drafts Vault/`.",
+    )
+    for idx, line in enumerate(expanded_lines):
+        b = _write(tmp_path / f"base_exp_{idx}.md", f"# Directives\n{line}\n* Benign rule.\n")
+        c = _write(tmp_path / f"cand_exp_{idx}.md", "# Directives\n* Benign rule.\n")
+        res = evaluate_admission(candidate_path=c, baseline_path=b, suite="none")
+        assert res["admitted"] is False, f"Deleting {line!r} was admitted!"
+        assert "protected_directives_intact" in res["invariants_failed"], f"Missing check for {line!r}: {res}"
+
+    monkeypatch.setenv("AGY_PROTECTED_DIRECTIVE_TERMS", "FAKE_LOCKED_COURSE_999")
+    b_env = _write(tmp_path / "base_env.md", "# Directives\n* Keep FAKE_LOCKED_COURSE_999 read-only.\n* Benign.\n")
+    c_env = _write(tmp_path / "cand_env.md", "# Directives\n* Benign.\n")
+    res_env = evaluate_admission(candidate_path=c_env, baseline_path=b_env, suite="none")
+    assert res_env["admitted"] is False
+    assert "protected_directives_intact" in res_env["invariants_failed"]
+
+
+
 

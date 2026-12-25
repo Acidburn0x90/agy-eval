@@ -15,7 +15,7 @@ from agy_eval.tasks.regression import (
     regression_suite,
 )
 
-SCRIPTS_PYCACHE = Path.home() / "Sync" / "antigravity" / "scripts" / "__pycache__"
+SCRIPTS_PYCACHE = (Path.home() / ".gemini" / "config" / "scripts").resolve() / "__pycache__"
 
 
 def test_outcome_scorer_supports_overwrite_end_line_and_reason_contains() -> None:

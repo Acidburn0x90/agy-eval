@@ -10,7 +10,7 @@ import pytest
 
 WRAPPER = Path.home() / ".local" / "bin" / "agy-eval"
 CLI_CMD = [str(WRAPPER)] if WRAPPER.is_file() else [sys.executable, "-B", "-m", "agy_eval"]
-SCRIPTS_PYCACHE = Path.home() / "Sync" / "antigravity" / "scripts" / "__pycache__"
+SCRIPTS_PYCACHE = (Path.home() / ".gemini" / "config" / "scripts").resolve() / "__pycache__"
 
 
 def test_cli_list_json(tmp_path: Path) -> None:
@@ -65,7 +65,7 @@ def test_cli_run_regression_ablation_json_and_zero_pycache(tmp_path: Path) -> No
     assert delta["delta_pass_rate"] == round(-2 / base_run["unique_samples"], 4)
     assert len(delta["changed_samples"]) == 2
 
-    # Zero pollution invariant on ~/Sync/antigravity/scripts/__pycache__
+    # Zero pollution invariant on resolved external scripts/__pycache__
     assert not SCRIPTS_PYCACHE.exists()
 
 

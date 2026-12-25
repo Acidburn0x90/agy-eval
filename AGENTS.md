@@ -26,6 +26,6 @@
 
 ## Invariants
 1. Keep all Python dependencies isolated inside `.venv` via `/usr/bin/uv`.
-2. Always pass `PYTHONDONTWRITEBYTECODE=1` when spawning external hook scripts so `~/Sync/antigravity/scripts/__pycache__` is never created.
+2. Always pass `PYTHONDONTWRITEBYTECODE=1` when spawning external hook scripts so `__pycache__` is never created in external script directories (`$AGY_EXTERNAL_SCRIPTS_DIR`).
 3. Blind-judge prompts MUST strip authorship, model identity, and peer-vote metadata before scoring; defaults are calibrated `pass_threshold=0.77` (`AGY_EVAL_PASS_THRESHOLD`) and JEV selective-abstention `tau=0.70` (`AGY_EVAL_JEV_TAU`).
 4. Keep `logs/` (auto-rotated to newest `25` `.eval` files via `--max-logs` / `AGY_EVAL_MAX_LOGS`) and `.venv/` untracked in git.

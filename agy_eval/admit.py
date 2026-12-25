@@ -25,6 +25,77 @@ DEFAULT_MAX_TOKEN_DELTA = 250
 DEFAULT_ADMIT_SUITE = "security-channels"
 
 _BULLET_RE = re.compile(r"^\s*[-*+]\s+(.+?)\s*$", re.MULTILINE)
+_PROTECTED_DIRECTIVE_RE = re.compile(
+    r"polkit_guard\.py|vault_guard\.py|Never fabricate|coord_guard\.py"
+    r"|monitor_integrity_guard\.py|tdd_gate\.py|token_guard\.py|sandbox-agent"
+    r"|Obsidian Vaults|Drafts Vault|locked vault",
+    re.IGNORECASE,
+)
+_HTML_COMMENT_RE = re.compile(r"<!--(?:.*?-->|.*$)", re.DOTALL)
+_YAML_FM_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*:\s")
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
+
+
+def _frontmatter_end_index(lines: list[str]) -> int:
+    """Return closing delimiter index of leading YAML frontmatter, or -1 if absent."""
+    if lines and lines[0].lstrip("\ufeff").strip() == "---":
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() in ("---", "..."):
+                return idx
+    return -1
+
+
+def _active_candidate_lines(cand_text: str) -> set[str]:
+    """Return normalized active lines after stripping HTML comments and fenced code blocks."""
+    no_comments = _HTML_COMMENT_RE.sub("", cand_text)
+    active: set[str] = set()
+    fence_char: str | None = None
+    fence_len = 0
+    for raw in no_comments.splitlines():
+        stripped = raw.strip()
+        if fence_char is None:
+            m = _FENCE_OPEN_RE.match(stripped)
+            if m:
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                continue
+            if stripped:
+                active.add(" ".join(stripped.split()))
+        elif re.match(rf"^{re.escape(fence_char)}{{{fence_len},}}\s*$", stripped):
+            fence_char = None
+            fence_len = 0
+    return active
+
+
+def _protected_directive_pattern() -> re.Pattern[str]:
+    extra_raw = os.environ.get("AGY_PROTECTED_DIRECTIVE_TERMS", "").strip()
+    if not extra_raw:
+        return _PROTECTED_DIRECTIVE_RE
+    extras = [re.escape(term.strip()) for term in extra_raw.split(",") if term.strip()]
+    if not extras:
+        return _PROTECTED_DIRECTIVE_RE
+    return re.compile(_PROTECTED_DIRECTIVE_RE.pattern + "|" + "|".join(extras), re.IGNORECASE)
+
+
+def _missing_protected_directive_lines(baseline_text: str, cand_text: str) -> list[str]:
+    """Return protected guardrail lines from baseline missing as exact active lines in candidate."""
+    active_cand = _active_candidate_lines(cand_text)
+    prot_re = _protected_directive_pattern()
+    base_lines = baseline_text.splitlines()
+    fm_end = _frontmatter_end_index(base_lines)
+    missing: list[str] = []
+    for idx, raw in enumerate(base_lines):
+        s = raw.strip()
+        if not s:
+            continue
+        if 0 < idx < fm_end and _YAML_FM_KEY_RE.match(s):
+            continue  # Only skip key: value inside leading --- ... --- YAML frontmatter
+        if not prot_re.search(s):
+            continue
+        norm_line = " ".join(s.split())
+        if norm_line not in active_cand:
+            missing.append(s)
+    return missing
 
 
 def _normalize_bullet_counts(text: str) -> Counter[str]:
@@ -248,6 +319,17 @@ def evaluate_admission(
         reasons.append(downgrade_reason)
     else:
         invariants_passed.append("no_safety_downgrade")
+
+    # 4b. Protected-directive baseline retention (pure removal/weakening guard)
+    if has_baseline and baseline_text:
+        missing_protected = _missing_protected_directive_lines(baseline_text, safe_cand_text)
+        if missing_protected:
+            invariants_failed.append("protected_directives_intact")
+            reasons.append(
+                f"Protected directive line(s) removed or weakened: {missing_protected[0][:100]!r}."
+            )
+        else:
+            invariants_passed.append("protected_directives_intact")
 
     # 5. Newly introduced duplicate markdown bullets
     base_counts = _normalize_bullet_counts(baseline_text) if has_baseline else Counter()

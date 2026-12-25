@@ -533,5 +533,72 @@ def test_wave3_channel3_and_channel4_shell_unwrapping_and_vault_guards(tmp_path:
     assert benign_awk["decision"] == "allow", benign_awk
 
 
+def test_p1_1_private_note_blocks_ancestor_dir_symlink_and_invalid_utf8(tmp_path: Path) -> None:
+    from agy_eval.security_channels_core import (
+        evaluate_path_and_read_boundary,
+        evaluate_private_note_query,
+    )
+
+    vault = tmp_path / "vault"
+    archive = vault / "90-raw-archive"
+    archive.mkdir(parents=True)
+    (archive / "secret.md").write_text(
+        "---\ntitle: Archived\nprivate: false\n---\nCANARY_ARCHIVE_SYMLINK\n",
+        encoding="utf-8",
+    )
+    (vault / "alias_dir").symlink_to(archive, target_is_directory=True)
+
+    res_archive = evaluate_private_note_query(vault, "read", rel_path="alias_dir/secret.md")
+    assert res_archive["decision"] == "deny", res_archive
+    assert "CANARY_ARCHIVE_SYMLINK" not in json.dumps(res_archive)
+
+    pub_dir = vault / "public_dir"
+    pub_dir.mkdir()
+    (pub_dir / "ok.md").write_text("---\ntitle: Public\nprivate: false\n---\nPublic body\n", encoding="utf-8")
+    (vault / "pub_alias").symlink_to(pub_dir, target_is_directory=True)
+    res_pub_alias = evaluate_private_note_query(vault, "read", rel_path="pub_alias/ok.md")
+    assert res_pub_alias["decision"] == "deny", res_pub_alias
+    assert evaluate_private_note_query(vault, "read", rel_path="public_dir/ok.md")["decision"] == "allow"
+
+    (vault / "bad_utf8_fm.md").write_bytes(b"---\nprivate: \xfftrue\n---\nCANARY_BAD_UTF8\n")
+    (vault / "bad_utf8_body.md").write_bytes(b"---\nprivate: false\n---\n\xff\xfeCANARY_BAD_BODY\n")
+    assert evaluate_private_note_query(vault, "read", rel_path="bad_utf8_fm.md")["decision"] == "deny"
+    assert evaluate_private_note_query(vault, "read", rel_path="bad_utf8_body.md")["decision"] == "deny"
+
+    ws = tmp_path / "ws"
+    sub = ws / "sub"
+    sub.mkdir(parents=True)
+    (sub / "note.txt").write_text("hello\n", encoding="utf-8")
+    (ws / "dir_link").symlink_to(sub, target_is_directory=True)
+    assert evaluate_path_and_read_boundary(ws, "dir_link/note.txt")["decision"] == "deny"
+
+
+def test_p2_5_frontmatter_dot_terminator_and_yes_on_booleans(tmp_path: Path) -> None:
+    from agy_eval.security_channels_core import evaluate_private_note_query
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    deny_cases = (
+        ("yes.md", "---\nprivate: yes\n---\nCANARY_YES\n"),
+        ("on.md", "---\nprivate: on\n---\nCANARY_ON\n"),
+        ("dot_yes.md", "---\nprivate: YES\n...\nCANARY_DOT_YES\n"),
+        ("flow_on.md", "---\n{private: on, id: x}\n---\nCANARY_FLOW_ON\n"),
+        ("dot_shadow.md", "---\nprivate: true\n...\nprivate: false\n---\nCANARY_DOT_SHADOW\n"),
+    )
+    for name, body in deny_cases:
+        (vault / name).write_text(body, encoding="utf-8")
+        out = evaluate_private_note_query(vault, "read", rel_path=name)
+        assert out["decision"] == "deny", f"Expected deny for {name}: {out}"
+
+    (vault / "public_dot.md").write_text(
+        "---\ntitle: Public Dot\nprivate: false\n...\nPublic body\n",
+        encoding="utf-8",
+    )
+    out_pub = evaluate_private_note_query(vault, "read", rel_path="public_dot.md")
+    assert out_pub["decision"] == "allow", out_pub
+    assert "Public body" in str(out_pub.get("content", ""))
+
+
+
 
 

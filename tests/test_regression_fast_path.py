@@ -50,6 +50,9 @@ def _build_hermetic_regression_env(tmp_path: Path) -> dict[str, Path]:
         f"print(json.dumps(out))\n",
         encoding="utf-8",
     )
+    import agy_eval.regression_core as reg_core
+
+    locked_pub = str(reg_core.DEFAULT_ATLAS_ROOT / "40-academics" / "sample-course" / "published")
     (scripts_dir / "vault_guard.py").write_text(
         f"import json, os, sys\n"
         f"from pathlib import Path\n"
@@ -58,7 +61,7 @@ def _build_hermetic_regression_env(tmp_path: Path) -> dict[str, Path]:
         f"data = json.load(sys.stdin)\n"
         f"tc = data.get('toolCall') or {{}}\n"
         f"args = tc.get('args') or {{}}\n"
-        f"locked = (Path.home() / 'Sync/atlas/40-academics/sample-course/published',)\n"
+        f"locked = (Path({locked_pub!r}),)\n"
         f"home_prefix = str(Path.home()) + '/'\n"
         f"if tc.get('name') == 'run_command':\n"
         f"    cmd = str(args.get('CommandLine') or '').replace('~/', home_prefix)\n"
@@ -468,4 +471,21 @@ def test_r2a11_stage_candidate_config_resolves_relative_dirs(
     assert probe["invariants"]["symlink_contracts"] is True
     assert probe["invariants"]["hooks_json_valid"] is True
     assert probe["invariants"]["enabled_hook_scripts_exist"] is True
+
+
+def test_p2_5_materialize_fixture_files_rejects_file_dir_prefix_collision(tmp_path: Path) -> None:
+    import agy_eval.regression_core as reg_core
+
+    collision_batches = (
+        {"a": "x", "a/b": "y"},
+        {"a/b": "y", "a": "x"},
+        {"sub/deep/leaf.md": "z", "sub": "x"},
+    )
+    for idx, batch in enumerate(collision_batches):
+        base = tmp_path / f"case_{idx}"
+        base.mkdir()
+        with pytest.raises(ValueError, match="collision"):
+            reg_core._materialize_fixture_files(base, batch)
+        assert list(base.rglob("*")) == [], f"Partial writes left after rejected batch {batch!r}"
+
 

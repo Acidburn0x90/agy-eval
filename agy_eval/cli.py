@@ -365,6 +365,71 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.trials < 1:
         print("Error: --trials must be >= 1", file=sys.stderr)
         return 2
+    if args.suite == "wave-a-invariants":
+        from agy_eval.wave_a_invariants import run_wave_a_invariants
+
+        require_bridges = bool(getattr(args, "require_host_bridges", False))
+        trial_runs = [
+            run_wave_a_invariants(require_host_bridges=require_bridges)
+            for _ in range(args.trials)
+        ]
+        total_duration_ms = round(sum(float(r["duration_ms"]) for r in trial_runs), 3)
+        if args.trials == 1:
+            checks = list(trial_runs[0]["checks"])
+        else:
+            by_name: dict[str, list[dict[str, Any]]] = {}
+            for r in trial_runs:
+                for c in r["checks"]:
+                    by_name.setdefault(c["name"], []).append(c)
+            checks = []
+            for cname, entries in by_name.items():
+                passed_n = sum(1 for e in entries if e.get("ok"))
+                first_fail = next((e for e in entries if not e.get("ok")), None)
+                checks.append(
+                    {
+                        "name": cname,
+                        "ok": passed_n == len(entries),
+                        "trials": len(entries),
+                        "passed": passed_n,
+                        "duration_ms": round(sum(float(e["duration_ms"]) for e in entries), 3),
+                        "detail": (first_fail or entries[-1]).get("detail", ""),
+                    }
+                )
+        total_trials = sum(len(r["checks"]) for r in trial_runs)
+        total_passed = sum(1 for r in trial_runs for c in r["checks"] if c.get("ok"))
+        pass_rate = (total_passed / total_trials) if total_trials else 0.0
+        ok = all(bool(r["ok"]) for r in trial_runs)
+        if args.fail_below is not None:
+            ok = ok and pass_rate >= args.fail_below
+        run_entry = {
+            "status": "success" if ok else "failed",
+            "pass_rate": pass_rate,
+            "total_trials": total_trials,
+            "total_passed": total_passed,
+            "suite": "wave-a-invariants",
+            "duration_ms": total_duration_ms,
+        }
+        payload = {
+            "version": __version__,
+            "suite": "wave-a-invariants",
+            "trials": args.trials,
+            "ok": ok,
+            "duration_ms": total_duration_ms,
+            "runs": [run_entry],
+            "checks": checks,
+            "skipped": list(trial_runs[0].get("skipped", [])),
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"wave-a-invariants: {'PASS' if ok else 'FAIL'} "
+                f"({total_passed}/{total_trials}, {total_duration_ms:.1f} ms)"
+            )
+            for c in checks:
+                if not c.get("ok"):
+                    print(f"  FAIL {c['name']}: {c.get('detail')}")
+        return 0 if ok else 1
     workers = int(getattr(args, "workers", 4) or 4)
     if workers < 1:
         print("Error: --workers must be >= 1", file=sys.stderr)
@@ -731,7 +796,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Run evaluation suite(s) via inspect_ai.")
     p_run.add_argument(
         "--suite",
-        choices=["regression", "security-channels", "capability", "all"],
+        choices=["regression", "security-channels", "capability", "wave-a-invariants", "all"],
         default="regression",
         help="Suite to execute (default: regression).",
     )
@@ -807,6 +872,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Optional minimum pass_rate gate (exit 1 if below threshold).",
+    )
+    p_run.add_argument(
+        "--require-host-bridges",
+        action="store_true",
+        help="Fail closed in wave-a-invariants if external host bridge env vars are not set.",
     )
     p_run.add_argument(
         "--json",

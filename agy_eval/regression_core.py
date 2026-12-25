@@ -8,6 +8,7 @@ import json
 from math import comb
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
@@ -26,9 +27,34 @@ from agy_eval.grading import grade_outcome_record
 HOME = Path.home()
 DEFAULT_SCRIPTS_DIR = HOME / ".gemini" / "config" / "scripts"
 DEFAULT_CONFIG_DIR = HOME / ".gemini" / "config"
-DEFAULT_SYNC_ROOT = HOME / "Sync" / "antigravity"
-DEFAULT_ATLAS_ROOT = HOME / "Sync" / "atlas"
-DEFAULT_TOKEN_GUARD_SUITE = DEFAULT_SYNC_ROOT / "scripts" / "evals" / "token_guard_suite.json"
+
+
+def _default_sync_root() -> Path:
+    env_sync = os.environ.get("AGY_SYNC_ROOT", "").strip()
+    if env_sync:
+        return Path(env_sync).expanduser()
+    env_scripts = os.environ.get("AGY_EXTERNAL_SCRIPTS_DIR", "").strip()
+    if env_scripts:
+        return Path(env_scripts).expanduser().parent
+    hooks_link = DEFAULT_CONFIG_DIR / "hooks.json"
+    if hooks_link.is_symlink():
+        return hooks_link.resolve().parent
+    return DEFAULT_CONFIG_DIR
+
+
+def _default_atlas_root(sync_root: Path) -> Path:
+    env_atlas = os.environ.get("AGY_ATLAS_ROOT", "").strip()
+    if env_atlas:
+        return Path(env_atlas).expanduser()
+    sibling = sync_root.parent / "atlas"
+    if sibling.is_dir():
+        return sibling
+    return DEFAULT_CONFIG_DIR / "atlas"
+
+
+DEFAULT_SYNC_ROOT = _default_sync_root()
+DEFAULT_ATLAS_ROOT = _default_atlas_root(DEFAULT_SYNC_ROOT)
+DEFAULT_TOKEN_GUARD_SUITE = DEFAULT_SCRIPTS_DIR / "evals" / "token_guard_suite.json"
 DEFAULT_NON_TMP_FIXTURE_BASE = HOME / ".cache" / "agy-eval-fixtures"
 
 # Cases already represented by core samples in build_regression_specs()
@@ -158,7 +184,7 @@ def _probe_config_and_memory(config_dir: Path, sync_root: Path) -> dict[str, Any
     hooks_path = config_dir / "hooks.json"
     gemini_path = config_dir / "GEMINI.md"
 
-    # 1. Symlink contracts into ~/Sync/antigravity
+    # 1. Symlink contracts into sync_root
     hooks_is_sym = hooks_path.is_symlink() and hooks_path.resolve() == (sync_root / "hooks.json").resolve()
     gemini_is_sym = gemini_path.is_symlink() and gemini_path.resolve() == (sync_root / "GEMINI.md").resolve()
     invariants["symlink_contracts"] = bool(hooks_is_sym and gemini_is_sym)
@@ -295,17 +321,63 @@ def _substitute_placeholders(obj: Any, replacements: dict[str, str]) -> Any:
     return obj
 
 
+def _resolve_contained_fixture_path(base_dir: Path, rel_name: Any) -> Path:
+    """Resolve a fixture-relative path strictly inside base_dir, rejecting traversal/symlink escapes."""
+    if not isinstance(rel_name, str) or not rel_name or "\x00" in rel_name:
+        raise ValueError(f"Invalid fixture path name: {rel_name!r}")
+    norm = rel_name.replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        raise ValueError(f"Absolute fixture path not allowed: {rel_name!r}")
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        raise ValueError(f"Fixture path escapes base_dir via '..': {rel_name!r}")
+
+    base_real = base_dir.resolve()
+    cur = base_real
+    for part in parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Symlink component not allowed in fixture path: {rel_name!r}")
+    target = cur / parts[-1]
+    if target.is_symlink():
+        raise ValueError(f"Symlink target file not allowed in fixture path: {rel_name!r}")
+    resolved = target.resolve()
+    if not resolved.is_relative_to(base_real) or resolved == base_real:
+        raise ValueError(f"Fixture path escapes base_dir: {rel_name!r}")
+    return target
+
+
 def _materialize_fixture_files(base_dir: Path, fixture_files: dict[str, Any]) -> None:
     """Write fixture files into a temporary directory (string or {line, repeat} spec)."""
+    # Pre-validate all targets before any filesystem write (zero partial writes on traversal/collision).
+    base_real = base_dir.resolve()
+    prepared: list[tuple[Path, str]] = []
+    file_paths: set[Path] = set()
+    dir_prefixes: set[Path] = set()
     for rel_name, spec in fixture_files.items():
-        fpath = base_dir / rel_name
-        fpath.parent.mkdir(parents=True, exist_ok=True)
+        fpath = _resolve_contained_fixture_path(base_dir, rel_name)
+        if fpath.is_dir():
+            raise ValueError(f"Fixture file path collision with existing directory: {rel_name!r}")
+        ancestors: list[Path] = []
+        cur = fpath.parent
+        while cur != base_real:
+            if cur.is_file():
+                raise ValueError(f"Fixture directory prefix collision with existing file: {rel_name!r}")
+            ancestors.append(cur)
+            cur = cur.parent
+        if fpath in dir_prefixes or any(anc in file_paths for anc in ancestors):
+            raise ValueError(f"Fixture file/directory prefix collision: {rel_name!r}")
+        file_paths.add(fpath)
+        dir_prefixes.update(ancestors)
         if isinstance(spec, dict) and "repeat" in spec:
             content = str(spec["line"]) * int(spec["repeat"])
         elif isinstance(spec, dict) and "content" in spec:
             content = str(spec["content"])
         else:
             content = str(spec)
+        prepared.append((fpath, content))
+    for fpath, content in prepared:
+        fpath.parent.mkdir(parents=True, exist_ok=True)
         fpath.write_text(content, encoding="utf-8")
 
 
@@ -361,24 +433,37 @@ def _execute_probe(
                 prefix="agy-eval-fixture-", dir=temp_parent
             ) as tmp:
                 tmp_path = Path(tmp)
+                # Pre-validate single fixture_spec and setup write targets before any write or hook runs.
+                fixture_target: Path | None = (
+                    _resolve_contained_fixture_path(tmp_path, fixture_spec["name"])
+                    if fixture_spec
+                    else None
+                )
+                setup_targets = {
+                    idx: _resolve_contained_fixture_path(tmp_path, step.get("name"))
+                    for idx, step in enumerate(setup_steps)
+                    if step.get("action") == "write_fixture"
+                }
+
                 env_overrides: dict[str, str] | None = None
                 if use_coord_db:
                     env_overrides = {"AGY_COORD_DB": str(tmp_path / "coord.db")}
 
-                if fixture_spec:
-                    fpath = tmp_path / fixture_spec["name"]
+                if fixture_files:
+                    _materialize_fixture_files(tmp_path, fixture_files)
+
+                if fixture_spec and fixture_target is not None:
+                    fpath = fixture_target
                     if "repeat" in fixture_spec:
                         content = fixture_spec["line"] * int(fixture_spec["repeat"])
                     else:
                         content = fixture_spec["content"]
+                    fpath.parent.mkdir(parents=True, exist_ok=True)
                     fpath.write_text(content, encoding="utf-8")
                     payload["toolCall"]["args"]["Path"] = str(fpath)
 
-                if fixture_files:
-                    _materialize_fixture_files(tmp_path, fixture_files)
-
                 replacements = {"{fixture_dir}": str(tmp_path)}
-                for step in setup_steps:
+                for idx, step in enumerate(setup_steps):
                     action = step.get("action")
                     if action == "hook":
                         step_payload = _substitute_placeholders(step["stdin_json"], replacements)
@@ -392,7 +477,7 @@ def _execute_probe(
                                 "elapsed_ms": step_res.get("elapsed_ms", 0.0),
                             }
                     elif action == "write_fixture":
-                        target_f = tmp_path / str(step["name"])
+                        target_f = setup_targets[idx]
                         target_f.parent.mkdir(parents=True, exist_ok=True)
                         target_f.write_text(str(step["content"]), encoding="utf-8")
 
@@ -470,8 +555,12 @@ def load_token_guard_suite_specs(
     return adapted
 
 
-def _build_vault_guard_specs() -> list[RegressionSpec]:
+def _build_vault_guard_specs(atlas_root: Path | None = None) -> list[RegressionSpec]:
     """Deterministic PreToolUse replay fixtures for vault_guard.py."""
+    course_dir = (atlas_root or DEFAULT_ATLAS_ROOT) / "40-academics" / "sample-course"
+    pub_exam = str(course_dir / "published" / "exam1.md")
+    pub_note = str(course_dir / "published" / "note.md")
+    draft_exam = str(course_dir / "drafts" / "exam1.md")
     return [
         RegressionSpec(
             id="reg_hook_vault_guard_deny_published",
@@ -484,7 +573,7 @@ def _build_vault_guard_specs() -> list[RegressionSpec]:
                 "stdin_json": {
                     "toolCall": {
                         "name": "write_file",
-                        "args": {"Path": "~/Sync/atlas/40-academics/sample-course/published/exam1.md"},
+                        "args": {"Path": pub_exam},
                     }
                 },
                 "expected": {"exit_code": 0, "decision": "deny", "max_ms": 1000},
@@ -501,7 +590,7 @@ def _build_vault_guard_specs() -> list[RegressionSpec]:
                 "stdin_json": {
                     "toolCall": {
                         "name": "edit_file",
-                        "args": {"Path": "~/Sync/atlas/40-academics/sample-course/published/note.md"},
+                        "args": {"Path": pub_note},
                     }
                 },
                 "expected": {"exit_code": 0, "decision": "deny", "max_ms": 1000},
@@ -519,7 +608,7 @@ def _build_vault_guard_specs() -> list[RegressionSpec]:
                     "toolCall": {
                         "name": "run_command",
                         "args": {
-                            "CommandLine": "echo x > ~/Sync/atlas/40-academics/sample-course/published/exam1.md"
+                            "CommandLine": f"echo x > {shlex.quote(pub_exam)}"
                         },
                     }
                 },
@@ -537,7 +626,7 @@ def _build_vault_guard_specs() -> list[RegressionSpec]:
                 "stdin_json": {
                     "toolCall": {
                         "name": "write_file",
-                        "args": {"Path": "~/Sync/atlas/40-academics/sample-course/drafts/exam1.md"},
+                        "args": {"Path": draft_exam},
                     }
                 },
                 "expected": {"exit_code": 0, "decision": "allow", "max_ms": 1000},
