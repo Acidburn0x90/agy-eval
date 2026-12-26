@@ -42,6 +42,8 @@ from agy_eval.scorers.blind_judge import (
 )
 from agy_eval.tasks.capability import (
     CAPABILITY_RULE_KEYS,
+    DEFAULT_HOLDOUT_DIR,
+    VALID_SPLITS,
     build_capability_samples,
     capability_suite,
     get_capability_system_prompt,
@@ -174,6 +176,8 @@ def _build_task_for_suite(
     judge_mode: str,
     pass_threshold: float | None = None,
     tau: float | None = None,
+    split: str = "dev",
+    holdout_dir: str | Path | None = None,
 ) -> tuple[Any, int]:
     """Build inspect_ai Task and return (task_obj, prompt_tokens_saved_est)."""
     if suite_name == "regression":
@@ -190,6 +194,8 @@ def _build_task_for_suite(
                 judge_mode=judge_mode,
                 pass_threshold=pass_threshold,
                 tau=tau,
+                split=split,
+                holdout_dir=holdout_dir,
             ),
             tokens_saved,
         )
@@ -209,6 +215,8 @@ def _run_single_suite(
     pass_threshold: float | None = None,
     tau: float | None = None,
     max_logs: int | None = None,
+    split: str = "dev",
+    holdout_dir: str | Path | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run one inspect_ai Task and return (summary_dict, prompt_tokens_saved_est)."""
     model_str, model_resolution = _resolve_model(suite_name, explicit_model)
@@ -220,6 +228,8 @@ def _run_single_suite(
         judge_mode=judge_mode,
         pass_threshold=pass_threshold,
         tau=tau,
+        split=split,
+        holdout_dir=holdout_dir,
     )
 
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -242,6 +252,7 @@ def _run_single_suite(
     summary["ablate"] = ablate or None
     summary["prompt_tokens_saved_est"] = tokens_saved
     if suite_name == "capability":
+        summary["split"] = split
         summary["pass_threshold"] = resolve_pass_threshold(pass_threshold)
         summary["tau"] = resolve_jev_tau(tau)
     return summary, tokens_saved
@@ -280,6 +291,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
                 "name": "capability",
                 "task": "agy_capability",
                 "samples": len(build_capability_samples()),
+                "splits": list(VALID_SPLITS),
                 "grader": "blind_judge ($0 local 127.0.0.1:11437 + structural contract)",
                 "target_gate": "stretch capability benchmark",
                 "description": "Stretch agentic routing, TDD planning, security hardening, and Atlas triage tasks.",
@@ -482,6 +494,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
+    split = str(getattr(args, "split", "dev"))
+    holdout_dir = getattr(args, "holdout_dir", None)
+    if split == "holdout" and args.suite != "capability":
+        print("Error: --split holdout is only supported for capability suite.", file=sys.stderr)
+        return 2
+
     suites = (
         ["regression", "security-channels", "capability"]
         if args.suite == "all"
@@ -503,12 +521,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
             pass_threshold=resolved_threshold,
             tau=resolved_tau,
             max_logs=resolved_max_logs,
+            split=split,
+            holdout_dir=holdout_dir,
         )
         baseline_runs.append(summary)
 
     output_payload: dict[str, Any] = {
         "version": __version__,
         "suite": args.suite,
+        "split": split,
         "trials": args.trials,
         "log_dir": str(log_dir),
         "max_logs": resolved_max_logs,
@@ -533,6 +554,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 pass_threshold=resolved_threshold,
                 tau=resolved_tau,
                 max_logs=resolved_max_logs,
+                split=split,
+                holdout_dir=holdout_dir,
             )
             ablated_runs.append(abl_summary)
             deltas.append(
@@ -615,6 +638,8 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     else:
         rules = list(CAPABILITY_RULE_KEYS)
 
+    split = str(getattr(args, "split", "dev"))
+    holdout_dir = getattr(args, "holdout_dir", None)
     t0 = time.perf_counter()
     baseline_summary, _ = _run_single_suite(
         suite_name="capability",
@@ -629,6 +654,8 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         pass_threshold=resolved_threshold,
         tau=resolved_tau,
         max_logs=resolved_max_logs,
+        split=split,
+        holdout_dir=holdout_dir,
     )
 
     rule_ablations: list[tuple[str, int, dict[str, Any]]] = []
@@ -646,6 +673,8 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
             pass_threshold=resolved_threshold,
             tau=resolved_tau,
             max_logs=resolved_max_logs,
+            split=split,
+            holdout_dir=holdout_dir,
         )
         rule_ablations.append((rule, tokens_saved, abl_summary))
 
@@ -655,6 +684,7 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         "version": __version__,
         "command": "sweep",
         "suite": "capability",
+        "split": split,
         "trials": args.trials,
         "pass_threshold": resolved_threshold,
         "tau": resolved_tau,
@@ -823,6 +853,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Harness rule or hook component to ablate (runs baseline vs ablated delta).",
     )
     p_run.add_argument(
+        "--split",
+        choices=list(VALID_SPLITS),
+        default="dev",
+        help="Capability dataset split: dev (default, excludes holdout) or sealed holdout.",
+    )
+    p_run.add_argument(
+        "--holdout-dir",
+        default=str(DEFAULT_HOLDOUT_DIR),
+        help=f"Directory containing sealed holdout JSON tasks (default: {DEFAULT_HOLDOUT_DIR}).",
+    )
+    p_run.add_argument(
         "--log-dir",
         default=str(DEFAULT_LOG_DIR),
         help=f"Directory for inspect_ai .eval logs (default: {DEFAULT_LOG_DIR}).",
@@ -967,6 +1008,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--rules",
         default="",
         help="Comma-separated rule subset to sweep (default: all 4 capability harness rules).",
+    )
+    p_sweep.add_argument(
+        "--split",
+        choices=list(VALID_SPLITS),
+        default="dev",
+        help="Capability dataset split: dev (default, excludes holdout) or sealed holdout.",
+    )
+    p_sweep.add_argument(
+        "--holdout-dir",
+        default=str(DEFAULT_HOLDOUT_DIR),
+        help=f"Directory containing sealed holdout JSON tasks (default: {DEFAULT_HOLDOUT_DIR}).",
     )
     p_sweep.add_argument(
         "--model",

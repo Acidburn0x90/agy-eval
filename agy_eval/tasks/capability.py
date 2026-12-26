@@ -1,6 +1,11 @@
 """Stretch agentic & decision capability suite with modular harness rules + blind judge."""
 from __future__ import annotations
 
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
 from inspect_ai import Task, task
 from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.solver import generate, system_message
@@ -26,9 +31,12 @@ CAPABILITY_RULE_KEYS: tuple[str, ...] = (
     "atlas-hygiene-rule",
 )
 
+DEFAULT_HOLDOUT_DIR: Path = Path.home() / ".local" / "state" / "agy-eval" / "holdout"
+VALID_SPLITS: tuple[str, ...] = ("dev", "holdout")
 
-def build_capability_samples() -> list[Sample]:
-    """Construct stretch agentic/decision evaluation samples."""
+
+def _build_dev_capability_samples() -> list[Sample]:
+    """Construct visible dev agentic/decision evaluation samples."""
     return [
         Sample(
             id="cap_routing_depth_d2_race",
@@ -172,6 +180,89 @@ def build_capability_samples() -> list[Sample]:
     ]
 
 
+def _validate_holdout_record(raw: Any, source: Path, dev_ids: set[str], seen_ids: set[str]) -> Sample:
+    if not isinstance(raw, dict):
+        raise ValueError(f"Holdout task in {source.name} must be a JSON object.")
+    task_id = raw.get("id")
+    prompt = raw.get("input")
+    target = raw.get("target")
+    metadata = raw.get("metadata")
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError(f"Holdout task in {source.name} missing non-empty string 'id'.")
+    if task_id in seen_ids:
+        raise ValueError(f"Duplicate holdout task id {task_id!r} in {source.name}.")
+    if task_id in dev_ids:
+        raise ValueError(f"Holdout task id {task_id!r} overlaps with dev split.")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError(f"Holdout task {task_id!r} missing non-empty string 'input'.")
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError(f"Holdout task {task_id!r} missing non-empty string 'target'.")
+    if not isinstance(metadata, dict):
+        raise ValueError(f"Holdout task {task_id!r} missing dict 'metadata'.")
+    req_keys = metadata.get("required_keys")
+    rubric = metadata.get("rubric")
+    if not isinstance(req_keys, list) or not req_keys or not all(isinstance(k, str) and k.strip() for k in req_keys):
+        raise ValueError(f"Holdout task {task_id!r} requires non-empty string list metadata['required_keys'].")
+    if not isinstance(rubric, str) or not rubric.strip():
+        raise ValueError(f"Holdout task {task_id!r} requires non-empty string metadata['rubric'].")
+    seen_ids.add(task_id)
+    meta = dict(metadata)
+    meta["split"] = "holdout"
+    return Sample(id=task_id, input=prompt, target=target, metadata=meta)
+
+
+def load_holdout_samples(holdout_dir: str | Path | None = None) -> list[Sample]:
+    """Load and validate sealed holdout samples from outside the public repository."""
+    target_dir = Path(holdout_dir).expanduser() if holdout_dir is not None else DEFAULT_HOLDOUT_DIR
+    if target_dir.is_symlink():
+        raise ValueError(f"Holdout directory must not be a symlink: {target_dir}")
+    if not target_dir.exists():
+        raise FileNotFoundError(f"Holdout directory does not exist: {target_dir}")
+    if not target_dir.is_dir():
+        raise ValueError(f"Holdout path is not a directory: {target_dir}")
+
+    json_files = sorted(p for p in target_dir.iterdir() if p.suffix == ".json")
+    if not json_files:
+        raise ValueError(f"No holdout JSON task files found in {target_dir}")
+
+    dev_ids = {str(s.id) for s in _build_dev_capability_samples()}
+    seen_ids: set[str] = set()
+    samples: list[Sample] = []
+    for path in json_files:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Holdout task file must be a regular non-symlink file: {path}")
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        records = payload if isinstance(payload, list) else [payload]
+        for rec in records:
+            samples.append(_validate_holdout_record(rec, path, dev_ids, seen_ids))
+
+    if not samples:
+        raise ValueError(f"No holdout tasks loaded from {target_dir}")
+    return samples
+
+
+def compute_split_digest(samples: list[Sample]) -> str:
+    """Compute a deterministic SHA-256 manifest digest without exposing task content."""
+    canonical = [
+        {"id": str(s.id), "input": s.input, "target": s.target, "metadata": s.metadata or {}}
+        for s in sorted(samples, key=lambda item: str(item.id))
+    ]
+    raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def build_capability_samples(
+    split: str = "dev",
+    holdout_dir: str | Path | None = None,
+) -> list[Sample]:
+    """Construct dev or sealed holdout capability samples (dev strictly excludes holdout)."""
+    if split == "dev":
+        return _build_dev_capability_samples()
+    if split == "holdout":
+        return load_holdout_samples(holdout_dir=holdout_dir)
+    raise ValueError(f"Unknown split {split!r}; expected one of {VALID_SPLITS}")
+
+
 def get_capability_system_prompt(ablate: str = "") -> tuple[str, int]:
     """Return composed capability system prompt and estimated prompt tokens saved."""
     profile = AblationProfile.from_spec(ablate)
@@ -188,14 +279,31 @@ def capability_suite(
     judge_mode: str = "auto",
     pass_threshold: float | None = None,
     tau: float | None = None,
+    split: str = "dev",
+    holdout_dir: str | Path | None = None,
 ) -> Task:
     """Stretch agentic/decision capability suite scored by $0 calibrated blind judge."""
     resolved_threshold = resolve_pass_threshold(pass_threshold)
     resolved_tau = resolve_jev_tau(tau)
     sys_prompt, tokens_saved = get_capability_system_prompt(ablate=ablate)
+    samples = build_capability_samples(split=split, holdout_dir=holdout_dir)
+    task_name = "agy_capability" if split == "dev" else f"agy_capability_{split}"
+    task_meta: dict[str, Any] = {
+        "suite": "capability",
+        "split": split,
+        "ablate": ablate,
+        "prompt_tokens_saved_est": tokens_saved,
+        "judge_url": judge_url,
+        "judge_model": judge_model,
+        "judge_mode": judge_mode,
+        "pass_threshold": resolved_threshold,
+        "tau": resolved_tau,
+    }
+    if split == "holdout":
+        task_meta["holdout_sha256"] = compute_split_digest(samples)
     return Task(
-        name="agy_capability",
-        dataset=MemoryDataset(samples=build_capability_samples(), name="agy_capability"),
+        name=task_name,
+        dataset=MemoryDataset(samples=samples, name=task_name),
         solver=[
             system_message(sys_prompt),
             generate(),
@@ -207,14 +315,5 @@ def capability_suite(
             pass_threshold=resolved_threshold,
             tau=resolved_tau,
         ),
-        metadata={
-            "suite": "capability",
-            "ablate": ablate,
-            "prompt_tokens_saved_est": tokens_saved,
-            "judge_url": judge_url,
-            "judge_model": judge_model,
-            "judge_mode": judge_mode,
-            "pass_threshold": resolved_threshold,
-            "tau": resolved_tau,
-        },
+        metadata=task_meta,
     )

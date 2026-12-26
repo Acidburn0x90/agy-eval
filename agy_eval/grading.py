@@ -84,3 +84,19 @@ def grade_outcome_record(
                 failures.append(f"invariant '{inv_name}' failed: {detail}")
 
     return len(failures) == 0, failures
+
+
+def diff_case_verdicts(
+    baseline: dict[str, bool],
+    candidate: dict[str, bool],
+) -> dict[str, list[str]]:
+    """Compare per-case boolean verdicts so symmetric flips cannot cancel out."""
+    base_ids = set(baseline)
+    cand_ids = set(candidate)
+    common = base_ids & cand_ids
+    return {
+        "pass_to_fail": sorted(cid for cid in common if baseline[cid] and not candidate[cid]),
+        "fail_to_pass": sorted(cid for cid in common if not baseline[cid] and candidate[cid]),
+        "missing_in_candidate": sorted(base_ids - cand_ids),
+        "unexpected_in_candidate": sorted(cand_ids - base_ids),
+    }
